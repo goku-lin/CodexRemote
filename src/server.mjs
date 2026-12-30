@@ -1,20 +1,26 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import { projectRoot } from './layout.mjs';
 import { supervise } from './supervisor.mjs';
 import { DeliveryStore, persistentToken } from './reliability.mjs';
 import { validateOptions,confirmedThreadSettings } from './relay-options.mjs';
 import {readDesktopNewChatPermission} from './desktop-preferences.mjs';
 import {ComposerRequests,goalChange,validatedContext,selectedContextInput} from './composer-context.mjs';
-import { decodeImage, imageReferences, mediaReferences } from './media.mjs';
+import { authorizedMediaSource, decodeImage, imageReferences, mediaReferences } from './media.mjs';
 import {serveMedia,serveImageBytes} from './media-http.mjs';
+import {MediaReader,MEDIA_CHUNK_BYTES} from './media-reader.mjs';
 import {htmlReferences,isLocalPreview} from '../public/html-links.js';
 import {previewMimes,previewHeaders,interactivePreviewHeaders} from './html-preview.mjs';
+import {renderVisualizeDocument,visualizePreviewHeaders,VISUALIZE_HOST_VERSION} from './visualize-host.mjs';
 import { BrowserAccess, isLocalBrowser } from './browser-access.mjs';
-import { sendText } from './http-response.mjs';
-import { SessionReadState } from './session-read-state.mjs';
+import { sendText, negotiateEncoding } from './http-response.mjs';
+import { createAssetBundler, rewriteIndexHtml, serveBundledAsset, sendCachedAsset } from './asset-bundle.mjs';
+import { SessionReadState, completionToken } from './session-read-state.mjs';
 import { contextUsage } from '../public/usage.js';
 import { normalizeQuestions, validateQuestionAnswers, questionReplies, questionCallId } from '../public/questions.js';
 import {sessionAttention} from '../public/session-attention.js';
@@ -29,24 +35,34 @@ import {Maintenance,maintenanceId} from './maintenance.mjs';
 import {editableMessages,messageKey,messageToken} from './message-edit.mjs';
 import {ConnectorAccess} from './connector-access.mjs';
 import {readRelease} from './connector-release.mjs';
+import {readHubLink,saveHubLink,removeHubLink,enrollWithHub} from './hub-link.mjs';
 import {creationMode,usesDesktop} from './thread-ownership.mjs';
-import {lanUpdateRequest,updateManifestPath} from './connector-updates.mjs';
+import {lanUpdateRequest,updateManifestPath,publisherUrls} from './connector-updates.mjs';
 import {DeviceGateway,executionPath} from './device-gateway.mjs';
 import {applyThreadStatus} from './thread-sync.mjs';
 import {rememberDesktopRuntime,applyDesktopRuntime as applyRuntime} from './desktop-runtime.mjs';
-import {HistorySync} from './history-sync.mjs';
+import {HistorySync,summarizeHistoryEvents} from './history-sync.mjs';
 import {deviceName} from '../public/device-names.js';
 import {normalizeUsageRange} from '../public/usage-range.js';
 import {AgentTasks} from './agent-tasks.mjs';
 import {agentTasksHttp} from './agent-tasks-http.mjs';
 import {ChatGptRelay} from './chatgpt-relay.mjs';
+import {T3Bridge} from './t3-bridge.mjs';
+import {createT3NativeProxy} from './t3-native-proxy.mjs';
+import {readCodexThreadRelations,readCodexSubagentTranscript,readGitDiff,buildCodexHandoffPrompt} from './codex-relations.mjs';
 import {applicationWorker,applicationManifest,applicationIcon,applicationIconStyle} from './app-shell.mjs';
 import {appIconTheme} from '../public/app-icon-themes.js';
 import {RemoteBrowser} from './remote-browser.mjs';
-import {sessionPin,setSessionPinned} from './session-pins.mjs';
+import {sessionPin,setSessionPinned,sessionSettled,setSessionSettled,sessionParentId,sideChatChildren,setSessionSideChatParent,removeSessionSideChatParent,sessionSnooze,setSessionSnooze,resolveSnoozeTarget,backfillQuotaSnoozes,findDueSnoozes} from './session-pins.mjs';
+import {createThreadSearcher} from './thread-search.mjs';
 import {BackgroundNotifications} from './background-notifications.mjs';
 import {LanAccess} from './network-mode.mjs';
 import {quotaSummary} from './account-privacy.mjs';
+import {LimitRecoveryManager} from './limit-recovery.mjs';
+import {offerablePromptSuggestion,PromptSuggestionStore} from './prompt-suggestion.mjs';
+import {uuidV7TimestampMs} from '../public/codex-feed-sort.js';
+
+const BUSY_TURN_STATUSES = new Set(['running','starting','waiting_input','waiting_approval','interrupting']);
 
 const root = projectRoot;
 const publicDir = path.join(root, 'public');
@@ -54,6 +70,7 @@ const port = Number(process.env.PORT || 4317);
 const defaultCwd = process.env.CODEX_WORKSPACE || root;
 const dataDir = process.env.CODEX_RELAY_DATA_DIR || path.join(root, '.relay-data');
 const host = process.env.HOST || '127.0.0.1';
+const loopbackOnly=['127.0.0.1','::1','localhost'].includes(host);
 const maintenance=new Maintenance({dataDir,port});
 const localDeviceId=process.env.CODEX_RELAY_LOCAL_DEVICE_ID || 'local';
 const executionNode=process.env.CODEX_RELAY_EXECUTION_NODE==='1';
@@ -66,20 +83,37 @@ const browserAccess = new BrowserAccess(dataDir);
 const backgroundNotifications=new BackgroundNotifications({directory:dataDir,subject:()=>browserAccess.externalOrigin()||'https://codex-remote.invalid',ownerActive:owner=>owner==='$local'||browserAccess.listDevices().some(device=>device.id===owner&&device.status==='authorized')});
 let notificationBatch=null;
 const chatgptRelay = new ChatGptRelay();
+const t3Bridge = new T3Bridge({ port: Number(process.env.T3_PORT || 3773), t3Home: process.env.T3_HOME || undefined, dataDir, loadProjectTitles: true });
+const t3NativeProxy = createT3NativeProxy({ t3Bridge, browserAccess, isLocalBrowser, publicDir });
+const t3Subscribers = new Map();
 const remoteBrowser = new RemoteBrowser({ dataDir });
-const agentTasks = new AgentTasks({directory:path.join(dataDir,'agent-runs')});
+const agentTasks = new AgentTasks({directory:path.join(dataDir,'agent-runs'),configFile:process.env.MODEL_DELEGATE_CONFIG || path.join(dataDir,'model-providers.json')});
 const connectorAccess = new ConnectorAccess(dataDir,relayToken);
 const sessionReadState = new SessionReadState(dataDir);
-let preferences = { hiddenProjects: [], hiddenModels: {}, deviceNames:{} };
+const limitRecovery = new LimitRecoveryManager({ file: path.join(dataDir, 'limit-recovery.json') });
+const threadSearcher = createThreadSearcher();
+const localMediaReader = new MediaReader({ maxConcurrentPreviews: 4, cacheDir: path.join(dataDir, 'media-cache') });
+const promptSuggestions = new PromptSuggestionStore(path.join(dataDir, 'prompt-suggestions.json'));
+const promptSamplePending = new Map();
+const promptSampleInFlight = new Map();
+const promptSampleTimers = new Map();
+let preferences = { hiddenProjects: [], hiddenModels: {}, deviceNames:{}, projectOrders:{} };
 try { preferences = { ...preferences, ...JSON.parse(fs.readFileSync(preferencesPath, 'utf8')) }; } catch { /* first run */ }
 const catalogs = new Map();
 const accountUsages = new Map();
-const historicalUsages=new Map(),historyUsageRequestedAt=new Map();
+const historicalUsages=new Map(),historyUsageRequestedAt=new Map(),historicalRangeCache=new Map();
+function clearHistoricalRangeCache(deviceId){
+  const prefix=deviceId+':';
+  for(const key of historicalRangeCache.keys())if(key.startsWith(prefix))historicalRangeCache.delete(key);
+}
 const historyRangeRequests=new Map();
 const composerRequests=new ComposerRequests({queue:queueCommand});
 const composerCatalogs=new Map();
 const usageRequestedAt = new Map();
 const mediaRequests = new Map();
+const pendingRewindRequests = new Map();
+const pendingForkRequests = new Map();
+const pendingThreadActions = new Map();
 
 const devices = new Map();
 const sessions = new Map();
@@ -93,21 +127,154 @@ const nativeSequences = new Map();
 const subscribers = new Map();
 const sseWriter = new SseWriter();
 const historySync = new HistorySync();
+const assetBundler = createAssetBundler({ rootDir: root, publicDir });
+const staticFileCache = new Map();
+const historyResponseCache = new Map();
+const bootstrapCache = new Map();
+let indexHtmlCache = null;
+function invalidateBootstrapCache() { bootstrapCache.clear(); }
+const brotliAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+
+function etagMatchesReq(req, etag) {
+  const raw = req?.headers?.['if-none-match'];
+  if (!raw || !etag) return false;
+  return String(raw).split(',').some(part => {
+    const token = part.trim();
+    return token === '*' || token === etag || token === `W/${etag}` || `W/${token}` === etag;
+  });
+}
+
+function compactBootstrapHistoricalUsage(usage) {
+  if (!usage || typeof usage !== 'object') return usage;
+  const { series, ...rest } = usage;
+  return rest;
+}
+
+function browserAccessState(req) {
+  const authorized = browserAccess.authorized(req);
+  const local = isLocalBrowser(req);
+  const privacyMode = authorized && !local && browserAccess.isPrivacyDevice(req);
+  return { required: !authorized, local, ...(privacyMode ? { privacyMode: true } : {}) };
+}
+
+async function sendPrecompressedJson(req, res, entry, { cacheControl = 'no-store', enableEtag = true } = {}) {
+  if (enableEtag && entry.etag && etagMatchesReq(req, entry.etag)) {
+    if (res.destroyed) return;
+    res.writeHead(304, { etag: entry.etag, vary: 'Accept-Encoding', 'cache-control': cacheControl });
+    res.end();
+    return;
+  }
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    vary: 'Accept-Encoding',
+    'cache-control': cacheControl,
+    ...(enableEtag && entry.etag ? { etag: entry.etag } : {})
+  };
+  const encoding = entry.identity.length >= 1024 ? negotiateEncoding(req.headers['accept-encoding']) : null;
+  let body = entry.identity;
+  if (encoding === 'br' && entry.br) {
+    body = entry.br;
+    headers['content-encoding'] = 'br';
+  } else if (encoding === 'gzip' && entry.gzip) {
+    body = entry.gzip;
+    headers['content-encoding'] = 'gzip';
+  }
+  if (res.destroyed) return;
+  headers['content-length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+async function packJsonEntry(payload, quality = 4) {
+  const identity = Buffer.from(JSON.stringify(payload));
+  const etag = 'W/"' + crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24) + '"';
+  const [brRaw, gzipRaw] = identity.length >= 1024
+    ? await Promise.all([
+      brotliAsync(identity, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: quality } }),
+      gzipAsync(identity)
+    ])
+    : [null, null];
+  return {
+    identity,
+    etag,
+    br: brRaw && brRaw.length < identity.length ? brRaw : null,
+    gzip: gzipRaw && gzipRaw.length < identity.length ? gzipRaw : null,
+    createdAt: Date.now()
+  };
+}
+
+async function sendCachedHistoryJson(req, res, cacheKey, payload, { noStore = false } = {}) {
+  let entry = cacheKey ? historyResponseCache.get(cacheKey) : null;
+  if (entry) {
+    historyResponseCache.delete(cacheKey);
+    historyResponseCache.set(cacheKey, entry);
+  } else {
+    const identity = Buffer.from(JSON.stringify(payload));
+    const etag = 'W/"' + crypto.createHash('sha256').update(identity).digest('hex').slice(0, 24) + '"';
+    const [brRaw, gzipRaw] = identity.length >= 1024
+      ? await Promise.all([
+        brotliAsync(identity, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } }),
+        gzipAsync(identity)
+      ])
+      : [null, null];
+    entry = {
+      identity,
+      etag,
+      br: brRaw && brRaw.length < identity.length ? brRaw : null,
+      gzip: gzipRaw && gzipRaw.length < identity.length ? gzipRaw : null
+    };
+    if (cacheKey && identity.length <= 8 * 1024 * 1024) {
+      historyResponseCache.set(cacheKey, entry);
+      while (historyResponseCache.size > 24) {
+        historyResponseCache.delete(historyResponseCache.keys().next().value);
+      }
+    }
+  }
+  const cacheControl = noStore ? 'no-store' : 'private, max-age=0, must-revalidate';
+  if (!noStore && entry.etag && etagMatchesReq(req, entry.etag)) {
+    if (res.destroyed) return;
+    res.writeHead(304, { etag: entry.etag, vary: 'Accept-Encoding', 'cache-control': cacheControl });
+    res.end();
+    return;
+  }
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    vary: 'Accept-Encoding',
+    'cache-control': cacheControl,
+    ...(!noStore && entry.etag ? { etag: entry.etag } : {})
+  };
+  const encoding = entry.identity.length >= 1024 ? negotiateEncoding(req.headers['accept-encoding']) : null;
+  let body = entry.identity;
+  if (encoding === 'br' && entry.br) {
+    body = entry.br;
+    headers['content-encoding'] = 'br';
+  } else if (encoding === 'gzip' && entry.gzip) {
+    body = entry.gzip;
+    headers['content-encoding'] = 'gzip';
+  }
+  if (res.destroyed) return;
+  headers['content-length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
 const serviceHealth = new ServiceHealth({root,dataDir,port,onChange:()=>broadcast('health',healthReport())});
 const networkCheck=createNetworkCheck();
 
 function healthReport(){
   const local=devices.get(localDeviceId),native=local?.nativeDesktop;
+  const t3Connected=Boolean(t3Bridge.ws?.readyState===1 || t3Bridge.shellCache.threads.size || t3Bridge.shellCache.projects.size);
   return {networkCheckRevision:1,checkedAt:serviceHealth.checkedAt || null,checking:Boolean(serviceHealth.busy),
     relay:{state:'ready',message:'Relay 后台运行正常'},
     runner:{state:local?.online ? 'ready' : 'offline',message:local?.online ? 'Runner 已连接' : local?.runtime==='restarting' ? 'Runner 正在自动恢复' : '等待 Runner 连接'},
-    desktop:{state:local?.online && native?.connected ? 'ready' : fs.existsSync(path.join(dataDir,'native-desktop-required.json')) ? 'offline' : 'disabled',message:local?.online && native?.connected ? '桌面原生连接正常' : '需要从原生入口打开 Codex 桌面'},
+    desktop:{state:local?.online && native?.connected ? 'ready' : fs.existsSync(path.join(dataDir,'native-desktop-required.json')) ? 'offline' : 'disabled',message:local?.online && native?.connected ? '桌面原生连接正常' : '需要打开或重开一次 Codex 桌面版以接入通道'},
+    t3:{state:t3Connected ? 'ready' : 'disabled',message:t3Connected ? 'T3 多模型已连接' : '未连接（打开 T3 Code 后自动连接）'},
     ...serviceHealth.report,
     resources:{browserConnections:subscribers.size,bufferedBytes:[...subscribers.keys(),...runnerStreams.values()].reduce((sum,res)=>sum+(res.writableLength || 0),0),historySync:historySync.stats()}};
 }
-const MAX_SESSION_EVENTS = 2400;
-const MAX_EVENT_TEXT = 80_000;
-const MAX_EVENT_OUTPUT = 24_000;
+const MAX_SESSION_EVENTS = 50_000;
+const MAX_EVENT_TEXT = 64_000;
+const MAX_EVENT_OUTPUT = 48_000;
 
 function clipEventText(value, limit) {
   if (value == null) return value;
@@ -121,11 +288,14 @@ function compactLiveEvent(value) {
   const params = message.params && { ...message.params };
   const item = params?.item && { ...params.item };
   if (item) {
-    for (const key of ['text', 'input', 'command']) if (item[key] != null) item[key] = clipEventText(item[key], MAX_EVENT_TEXT);
+    const isProse = ['userMessage', 'agentMessage', 'plan'].includes(item.type);
+    for (const key of ['input', 'command']) if (item[key] != null) item[key] = clipEventText(item[key], MAX_EVENT_TEXT);
+    if (!isProse && item.text != null) item.text = clipEventText(item.text, MAX_EVENT_TEXT);
     for (const key of ['output', 'aggregatedOutput']) if (item[key] != null) item[key] = clipEventText(item[key], MAX_EVENT_OUTPUT);
     params.item = item;
   }
-  if (params?.delta != null) params.delta = clipEventText(params.delta, 12_000);
+  const isProseDelta = message.method === 'item/agentMessage/delta' || message.method === 'item/plan/delta';
+  if (!isProseDelta && params?.delta != null) params.delta = clipEventText(params.delta, 12_000);
   if (params) message.params = params;
   return { ...value, message };
 }
@@ -133,12 +303,15 @@ function compactLiveEvent(value) {
 function addDevice(device) {
   devices.set(device.id, { online: false, capabilities: [], ...device });
   if (!runnerQueues.has(device.id)) runnerQueues.set(device.id, []);
+  invalidateBootstrapCache();
 }
 
 addDevice({ id: localDeviceId, name: process.env.CODEX_RELAY_LOCAL_DEVICE_NAME || '本机 Runner', platform: `${process.platform} · 本地`, cwd: defaultCwd, kind: 'local' });
 for(const connector of connectorAccess.list())addDevice({id:connector.id,name:connector.name,platform:'Windows · 远程',kind:'remote',runtime:connector.revokedAt ? 'revoked' : 'offline'});
 for (const metadata of Object.values(deliveries.data.sessions)) {
-  sessions.set(metadata.id,{...metadata,source:metadata.threadId ? 'imported' : metadata.source,hidden:preferences.hiddenProjects.includes(metadata.projectId),events:[],historyVersion:null,historyLoaded:false,historyRequested:false});
+  if (process.env.CODEX_RELAY_EXECUTION_NODE === '1' && metadata.deviceId !== localDeviceId) continue;
+  const refreshedProject = metadata.cwd ? projectFor(metadata.deviceId, metadata.cwd, metadata.desktopProject) : null;
+  sessions.set(metadata.id,{...metadata,...(refreshedProject ? {projectName:refreshedProject.name} : {}),source:metadata.threadId ? 'imported' : metadata.source,hidden:preferences.hiddenProjects.includes(metadata.projectId),events:[],historyVersion:null,historyLoaded:false,historyRequested:false});
   if (!devices.has(metadata.deviceId)) addDevice({id:metadata.deviceId,name:metadata.deviceId,cwd:metadata.cwd,kind:'remote'});
 }
 for (const receipt of deliveries.queued()) runnerQueues.get(receipt.deviceId)?.push(receipt.command);
@@ -169,11 +342,11 @@ function parseBody(req) {
     let text = '', bytes = 0;
     req.on('data', chunk => {
       bytes += Buffer.byteLength(chunk);
-      if (bytes > 16_000_000) { text = ''; reject(new Error('request body too large')); return; }
+      if (bytes > 64_000_000) { text = ''; reject(new Error('request body too large')); return; }
       text += chunk;
     });
     req.on('end', () => {
-      if (bytes > 16_000_000) return;
+      if (bytes > 64_000_000) return;
       if (!text) return resolve({});
       try { resolve(JSON.parse(text)); } catch { reject(new Error('invalid JSON')); }
     });
@@ -184,7 +357,11 @@ function parseBody(req) {
 function serializeDevice(device) {
   const { id, name, platform, cwd, online, kind, capabilities, runtime, nativeDesktop, connectorVersion,executionRelay } = device;
   const displayName=Object.hasOwn(preferences.deviceNames || {},id)?preferences.deviceNames[id]:name,iconTheme=preferences.deviceIconThemes?.[id]||'auto';
-  return { id, name:displayName, iconTheme,appIconStyle:id===localDeviceId?applicationIconStyle(displayName,iconTheme):null, platform, cwd, online, kind, capabilities, runtime, nativeDesktop,desktopThreadCreateRevision:device.desktopThreadCreateRevision || 0,ownershipRevision:device.ownershipRevision || 0, connectorVersion,executionRelay:Boolean(executionRelay),performanceSettings:performanceSettings(executionRelay ? device.performanceSettings : preferences.performance?.[id]) };
+  return { id, name:displayName, iconTheme,appIconStyle:id===localDeviceId?applicationIconStyle(displayName,iconTheme):null, platform, cwd, online, kind, capabilities, runtime, nativeDesktop,desktopThreadCreateRevision:device.desktopThreadCreateRevision || 0,ownershipRevision:device.ownershipRevision || 0, connectorVersion,executionRelay:Boolean(executionRelay),performanceSettings:performanceSettings(executionRelay ? device.performanceSettings : preferences.performance?.[id]),projectOrder:projectOrderFor(id) };
+}
+function projectOrderFor(id) {
+  const order=preferences.projectOrders?.[id];
+  return Array.isArray(order) ? order : undefined;
 }
 function renameComputer(id,value,iconTheme){
   const name=deviceName(value),theme=iconTheme==null?null:appIconTheme(iconTheme);
@@ -208,17 +385,120 @@ function sessionControls(session) {
 function catalogFor(deviceId) {
   return {...(catalogs.get(deviceId) || {models:[],permissions:[],pending:true}),hiddenModels:preferences.hiddenModels[deviceId] || []};
 }
-function savePreferences() {
+function savePreferences(value=preferences) {
   fs.mkdirSync(dataDir,{recursive:true});
   const temporary=preferencesPath+'.tmp';
-  fs.writeFileSync(temporary,JSON.stringify(preferences));fs.renameSync(temporary,preferencesPath);
+  fs.writeFileSync(temporary,JSON.stringify(value));fs.renameSync(temporary,preferencesPath);
+  invalidateBootstrapCache();
+}
+
+function promptSuggestionsEnabled() {
+  return preferences.promptSuggestionsEnabled !== false;
+}
+function isSessionBusyForSuggestion(session) {
+  return !session || ['running','starting','waiting_approval','waiting_input','interrupting'].includes(session.status);
+}
+function latestCompletedTurnId(session) {
+  if (!session) return null;
+  if (Array.isArray(session.turns)) {
+    for (let i = session.turns.length - 1; i >= 0; i--) {
+      const turn = session.turns[i];
+      if (turn?.id && turn.status === 'completed') return turn.id;
+    }
+  }
+  if (session.liveTurn?.id && session.liveTurn.status === 'completed') return session.liveTurn.id;
+  if (Array.isArray(session.events)) {
+    for (let i = session.events.length - 1; i >= 0; i--) {
+      const msg = session.events[i]?.message;
+      if (msg?.method === 'turn/completed' && msg.params?.turn?.status === 'completed' && msg.params.turn.id) return msg.params.turn.id;
+    }
+  }
+  return null;
+}
+function lastUserPromptFor(session) {
+  if (!Array.isArray(session?.events)) return null;
+  for (let i = session.events.length - 1; i >= 0; i--) {
+    const ev = session.events[i];
+    if (ev?.type === 'user_message' && typeof ev.text === 'string' && ev.text.trim()) return ev.text.trim();
+  }
+  return null;
+}
+function sessionPromptSuggestion(session) {
+  if (!promptSuggestionsEnabled() || !session?.threadId || isSessionBusyForSuggestion(session)) return null;
+  const turnId = latestCompletedTurnId(session);
+  const entry = turnId ? promptSuggestions.get(session.threadId, turnId) : (['done','synced'].includes(session.status) ? promptSuggestions.get(session.threadId, null) : null);
+  if (!entry?.text) return null;
+  return { text: entry.text, turnId: entry.turnId || null, updatedAt: entry.updatedAt || null };
+}
+function requestPromptSuggestion(session, explicitTurnId = null) {
+  if (!session?.threadId || isSessionBusyForSuggestion(session)) return Promise.resolve({ threadId: session?.threadId || null, turnId: null, text: null, skipped: 'busy' });
+  const device = devices.get(session.deviceId);
+  if (!device?.online) return Promise.resolve({ threadId: session.threadId, turnId: null, text: null, skipped: 'offline' });
+  const turnId = explicitTurnId || latestCompletedTurnId(session);
+  const cached = promptSuggestions.get(session.threadId, turnId);
+  if (cached && (turnId || !session.updatedAt || cached.updatedAt >= session.updatedAt)) {
+    return Promise.resolve({ ...cached, cached: true, skipped: null });
+  }
+  if (usesDesktop(session) && device?.nativeDesktop?.connected && !device.nativeDesktop.capabilities?.promptSuggestions) {
+    return Promise.resolve({
+      threadId: session.threadId,
+      turnId,
+      text: cached?.text || null,
+      skipped: 'desktop_proxy_needs_restart',
+      needsDesktopRestart: true,
+      cached: Boolean(cached)
+    });
+  }
+  const key = `${session.threadId}:${turnId || 'latest'}`;
+  const existing = promptSampleInFlight.get(key);
+  if (existing) return existing;
+  const promise = new Promise(resolve => {
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      promptSamplePending.delete(requestId);
+      resolve({ threadId: session.threadId, turnId, text: null, skipped: 'timeout' });
+    }, 28000);
+    timer.unref?.();
+    promptSamplePending.set(requestId, { deviceId: session.deviceId, timer, resolve });
+    try {
+      queueCommand(session.deviceId, { type: 'samplePrompt', requestId, sessionId: session.id, threadId: session.threadId, expectedTurnId: turnId || null });
+    } catch {
+      clearTimeout(timer);
+      promptSamplePending.delete(requestId);
+      resolve({ threadId: session.threadId, turnId, text: null, skipped: 'queue_error' });
+    }
+  }).finally(() => {
+    promptSampleInFlight.delete(key);
+  });
+  promptSampleInFlight.set(key, promise);
+  return promise;
+}
+function scheduleAutoPromptSuggestion(session, completedTurnId = null) {
+  if (!promptSuggestionsEnabled() || !session?.id || !session.threadId || session.hidden || session.archived) return;
+  const prev = promptSampleTimers.get(session.id);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    promptSampleTimers.delete(session.id);
+    if (!promptSuggestionsEnabled() || session.hidden || session.archived || session.status !== 'done') return;
+    const turnId = completedTurnId || latestCompletedTurnId(session);
+    if (turnId && promptSuggestions.get(session.threadId, turnId)) return;
+    requestPromptSuggestion(session, turnId).catch(() => {});
+  }, 450);
+  timer.unref?.();
+  promptSampleTimers.set(session.id, timer);
 }
 
 function serializeSession(session, includeEvents = true) {
   if(session.relayMetadata)return {...session.relayMetadata,...sessionPin(preferences,session.id)};
+  const settled = sessionSettled(preferences,session.id);
   const result = {
     id: session.id,
     ...sessionPin(preferences,session.id),
+    settled,
+    snooze: sessionSnooze(preferences,session.id),
+    snoozeWokeAt: session.snoozeWokeAt || null,
+    snoozeWakeReason: session.snoozeWakeReason || null,
+    parentSessionId: sessionParentId(preferences,session.id),
     title: session.title,
     deviceId: session.deviceId,
     threadId: session.threadId,
@@ -226,7 +506,7 @@ function serializeSession(session, includeEvents = true) {
     pendingAttention: sessionAttention(session).filter(item=>item.kind==='question').concat([...pendingApprovals.values()].filter(item=>item.sessionId===session.id).map(item=>({id:item.key,kind:'approval',turnId:item.params?.turnId || null}))),
     controls: sessionControls(session),
     queuedInputs:session.queuedInputs || [],
-    editableMessages:editableMessages(session),
+    editableMessages: (!includeEvents && settled) ? [] : editableMessages(session),
     editRecovery:session.editRecovery || null,
     historyLoaded: Boolean(session.historyLoaded),
     historyLimit: session.historyLimit || null,
@@ -255,6 +535,13 @@ function serializeSession(session, includeEvents = true) {
     messageCount: Number.isFinite(session.messageCount) ? session.messageCount : null,
     turnCount: session.turnCount || null,
     historyVersion: session.historyVersion || null,
+    limitRecovery: limitRecovery.forSession(session.id),
+    promptSuggestion: sessionPromptSuggestion(session),
+    workingSince: BUSY_TURN_STATUSES.has(session.status)
+      ? (Number(session.activeTurnStartedAt) || Number(session.lastUserMessageAt) || uuidV7TimestampMs(session.activeTurnId) || Number(session.createdAt) || null)
+      : null,
+    lastUserMessageAt: Number(session.lastUserMessageAt) || null,
+    completedAt: Number(session.completedAt) || null,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt || session.createdAt
   };
@@ -267,7 +554,8 @@ function writeSse(res, event, value) {
 }
 
 function broadcast(event, value) {
-  if((event==='session'||event==='snapshot')&&!notificationBatch){notificationBatch=setTimeout(()=>{notificationBatch=null;try{backgroundNotifications.observe(visibleSessions());}catch{}},150);notificationBatch.unref?.();}
+  invalidateBootstrapCache();
+  if((event==='session'||event==='snapshot')&&!notificationBatch){notificationBatch=setTimeout(()=>{notificationBatch=null;try{const activeDeviceList=[...devices.values()].filter(d=>d && d.runtime!=='revoked');backgroundNotifications.observe(visibleSessions(),{multiDevice:activeDeviceList.length>1,deviceNameFor:id=>{const d=devices.get(id);return d?serializeDevice(d).name:'';}});}catch{}},150);notificationBatch.unref?.();}
   removeUnauthorizedSubscribers();
   for (const res of subscribers.keys()) {
     if(!writeSse(res,event,value))subscribers.delete(res);
@@ -282,11 +570,52 @@ function publishHealth(){
   lastHealthSignature=signature;broadcast('health',report);
 }
 
-function removeUnauthorizedSubscribers() {
+function removeUnauthorizedSubscribers({ clearDeviceIds = null } = {}) {
   for(const [res,req] of subscribers)if(!browserAccess.authorized(req,{touch:false})){
     subscribers.delete(res);
-    try {writeSse(res,'access_revoked',{message:'此浏览器的授权已撤销或过期，请重新配对。'});res.end();} catch {res.destroy();}
+    const verified = clearDeviceIds ? browserAccess.verifiedDeviceRecord(req)?.device : null;
+    const clearData = Boolean((verified && clearDeviceIds.has(verified.id)) || browserAccess.wasPrivacyDevice(req));
+    try {writeSse(res,'access_revoked',{message:'此浏览器的授权已撤销或过期，请重新配对。',...(clearData ? { clearData: true } : {})});res.end();} catch {res.destroy();}
   }
+  for(const [res,entry] of t3Subscribers)if(!browserAccess.authorized(entry.req,{touch:false})){
+    t3Subscribers.delete(res);
+    const verified = clearDeviceIds ? browserAccess.verifiedDeviceRecord(entry.req)?.device : null;
+    const clearData = Boolean((verified && clearDeviceIds.has(verified.id)) || browserAccess.wasPrivacyDevice(entry.req));
+    try {entry.unsubscribe?.();} catch {}
+    try {writeSse(res,'access_revoked',{message:'此浏览器的授权已撤销或过期，请重新配对。',...(clearData ? { clearData: true } : {})});res.end();} catch {res.destroy();}
+  }
+}
+
+function fullT3UiUrl(req) {
+  const hostHeader = String(req.headers.host || '').trim();
+  const hostname = hostHeader.replace(/:\d+$/, '');
+  if (/^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/i.test(hostname)) return `https://${hostname}:10000/`;
+  const external = browserAccess.externalOrigin();
+  if (external) {
+    try {
+      const extUrl = new URL(external);
+      if (/^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/i.test(extUrl.hostname) && !isLocalBrowser(req)) {
+        return `https://${extUrl.hostname}:10000/`;
+      }
+    } catch { /* ignore */ }
+  }
+  return process.env.T3_DIRECT_LOCAL === '1' ? `http://127.0.0.1:${Number(process.env.T3_PORT || 3773)}/` : 'http://127.0.0.1:4327/';
+}
+
+function parseT3ImageAttachments(raw) {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) throw new Error('图片附件格式无效。');
+  if (raw.length > 4) throw new Error('一次最多附加 4 张图片。');
+  return raw.map(item => {
+    const decoded = decodeImage(item?.dataUrl);
+    if (decoded.bytes.length > 10 * 1024 * 1024) throw new Error('单张图片不能超过 10 MB。');
+    return {
+      name: String(item?.name || 'image.png').slice(0, 200),
+      mimeType: decoded.mime,
+      sizeBytes: decoded.bytes.length,
+      dataUrl: `data:${decoded.mime};base64,${decoded.bytes.toString('base64')}`
+    };
+  });
 }
 
 function record(session, value) {
@@ -300,6 +629,7 @@ function record(session, value) {
     }
     session.events.push(event);
     if (session.events.length > MAX_SESSION_EVENTS) session.events.splice(0, session.events.length - MAX_SESSION_EVENTS);
+    session.liveEventSeq = (session.liveEventSeq || 0) + 1;
   }
   broadcast('relay', event);
 }
@@ -330,10 +660,19 @@ function findSession(deviceId, sessionId, message) {
 function importedSessionId(deviceId, threadId) { return `thread-${deviceId}-${threadId}`; }
 
 function projectFor(deviceId, cwd, desktopProject) {
-  if(desktopProject?.id && desktopProject.name && desktopProject.cwd)return {id:`project-${deviceId}:desktop:${desktopProject.id}`,name:desktopProject.name,cwd:desktopProject.cwd,desktopProject};
+  if(desktopProject?.id && desktopProject.name && desktopProject.cwd){
+    const rawName = String(desktopProject.name).trim();
+    const name = /^[A-Za-z]:[\\/]|^\//.test(rawName)
+      ? (t3Bridge.projectTitleForPath(desktopProject.cwd) || rawName.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || rawName)
+      : rawName;
+    return {id:`project-${deviceId}:desktop:${desktopProject.id}`,name,cwd:desktopProject.cwd,desktopProject};
+  }
   const normalized = String(cwd || defaultCwd).replace(/[\\/]+$/, '') || defaultCwd;
-  const name = normalized.split(/[\\/]/).filter(Boolean).at(-1) || '未命名项目';
+  const name = t3Bridge.projectTitleForPath(normalized) || normalized.split(/[\\/]/).filter(Boolean).at(-1) || '未命名项目';
   return { id: `project-${deviceId}:${normalized.toLowerCase()}`, name, cwd: normalized };
+}
+function projectAliases(deviceId,desktopProject) {
+  return Array.isArray(desktopProject?.aliases) ? desktopProject.aliases.map(id=>`project-${deviceId}:desktop:${id}`) : [];
 }
 
 function threadStatus(thread) {
@@ -349,7 +688,18 @@ function threadTitle(thread) {
   return title.trim() || `Codex 线程 ${String(thread.id).slice(0, 8)}`;
 }
 
-function publishSession(session) { sessionReadState.observe(session); deliveries.sessionChanged(session); if (!session.hidden) broadcast('session', serializeSession(session, false)); }
+function clearSnoozeOnActivity(session) {
+  if (!session || session.relayMetadata) return;
+  const existing = sessionSnooze(preferences, session.id);
+  if (!existing) return;
+  const isBusy = BUSY_TURN_STATUSES.has(session.status);
+  const hasAttention = sessionAttention(session).some(item => item.kind === 'question')
+    || [...pendingApprovals.values()].some(item => item.sessionId === session.id);
+  if (!isBusy && !hasAttention) return;
+  setSessionSnooze(preferences, session.id, null);
+  savePreferences();
+}
+function publishSession(session) { clearSnoozeOnActivity(session); invalidateBootstrapCache(); sessionReadState.observe(session); deliveries.sessionChanged(session); if (!session.hidden) broadcast('session', serializeSession(session, false)); }
 function deliveryResult(receipt) { return {id:receipt.id,sessionId:receipt.sessionId,state:receipt.state,error:receipt.error || null,...(receipt.scope?.startsWith('queued:') ? {response:receipt.response} : {})}; }
 function updateDelivery(session,state,error=null) {
   deliveries.forSession(session.id,state,error);
@@ -379,7 +729,7 @@ function dispatchQueuedInput(session,item,mode,check=null) {
   if(mode==='steer')for(const key of ['model','effort','permission','serviceTier'])delete command[key];
   Object.assign(item,{state:'dispatching',deliveryId,mode,expectedTurnId:session.activeTurnId,dispatchedAt:Date.now(),error:null});
   session.pendingSend={at:item.dispatchedAt,previousTurnId:session.turns?.at(-1)?.id};
-  if(mode!=='steer')session.status='starting';
+  if(mode!=='steer'){session.status='starting';session.activeTurnStartedAt=item.dispatchedAt;session.lastUserMessageAt=item.dispatchedAt;}
   if(check) {deliveries.add(check,session,{queued:true},command);deliveries.update(item.id,'consumed');}
   else {deliveries.dispatch(item.id,command);deliveries.sessionChanged(session);}
   queueCommand(session.deviceId,command);publishSession(session);
@@ -419,11 +769,65 @@ function projectCatalog() {
   }
   return [...projects.values(),...[...remoteProjects.values()].flat()].sort((a,b) => a.name.localeCompare(b.name));
 }
+function localAgentProject(id){
+  if(id==='device-default')return {id,name:'默认目录',cwd:devices.get(localDeviceId)?.cwd || defaultCwd};
+  return projectCatalog().find(project=>project.id===id && project.deviceId===localDeviceId && !project.hidden);
+}
 function visibleSessions() { return [...sessions.values()].filter(session => !session.hidden).map(session => serializeSession(session, false)); }
 function updateProjectSubscriptions(deviceId) {
   const hiddenCwds = projectCatalog().filter(project => project.deviceId === deviceId && project.hidden).map(project => project.cwd);
   const threadIds = [...sessions.values()].filter(session => session.deviceId === deviceId && !session.hidden && session.threadId).map(session => session.threadId);
   queueCommand(deviceId, { type: 'projectSubscriptions', hiddenCwds, threadIds });
+}
+function refreshProjectVisibility(deviceIds) {
+  const selected=new Set(deviceIds);
+  const hiddenProjects=new Set(preferences.hiddenProjects);
+  for (const session of sessions.values()) {
+    if(!selected.has(session.deviceId))continue;
+    const hidden=hiddenProjects.has(session.projectId);
+    if (hidden && !session.hidden && session.source === 'imported') {
+      session.events = []; session.turns = []; session.historyLoaded = false; session.historyRequested = false; session.historyVersion = null; session.liveEventSeq = 0;
+    }
+    session.hidden = hidden || Boolean(session.archived);
+  }
+  for (const id of selected) { updateProjectSubscriptions(id); queueCommand(id, { type: 'listThreads' }); }
+  publishSnapshot();
+}
+
+async function saveProjectSettings(res,body) {
+  const {deviceId,projectOrder,visibilityChanges=[]}=body;
+  const target=devices.get(deviceId);
+  if(!target)return sendError(res,404,'执行设备不存在。');
+  const prefix=`project-${deviceId}:`;
+  const belongsToDevice=id=>typeof id==='string' && id.startsWith(prefix) && id.length>prefix.length;
+  const projects=projectCatalog().filter(project=>project.deviceId===deviceId);
+  const byId=new Map(projects.map(project=>[project.id,project]));
+  const orderChanged=Object.hasOwn(body,'projectOrder');
+  if(orderChanged && (!Array.isArray(projectOrder) || projectOrder.some(id=>!belongsToDevice(id))))return sendError(res,400,'无效的项目顺序。');
+  if(!Array.isArray(visibilityChanges) || visibilityChanges.some(change=>!byId.has(change?.id) || typeof change.hidden!=='boolean'))return sendError(res,400,'项目已变化，请重新打开管理后再保存。');
+  const changes=new Map(visibilityChanges.map(({id,hidden})=>[id,hidden]));
+  if(changes.size && !executionNode && target.executionRelay){
+    if(!target.online)return sendError(res,409,'请先恢复 '+target.name+' 的连接再保存项目显示设置。');
+    const hiddenProjects=projects.filter(project=>changes.get(project.id) ?? project.hidden).map(project=>project.id);
+    const result=await gateway.call(deviceId,'http',{request:{path:'/api/projects',method:'PATCH',body:JSON.stringify({hiddenProjects})}});
+    if(result.status!==200)return sendError(res,503,'执行设备项目显示设置未保存。');
+  }
+  const saved=projectOrderFor(deviceId) || [];
+  if(!orderChanged && !changes.size)return sendJson(res,200,{projectOrder:saved,projects:projectCatalog()});
+  const incoming=new Set(projectOrder);
+  const positions=orderChanged ? [...incoming,...saved.filter(id=>!incoming.has(id))] : saved;
+  const hiddenProjects=new Set(preferences.hiddenProjects);
+  for(const [id,hidden] of changes){
+    for(const projectId of [id,...projectAliases(deviceId,byId.get(id).desktopProject)]){
+      if(hidden)hiddenProjects.add(projectId);else hiddenProjects.delete(projectId);
+    }
+  }
+  const next={...preferences,projectOrders:{...preferences.projectOrders,[deviceId]:positions},hiddenProjects:[...hiddenProjects]};
+  savePreferences(next);
+  preferences=next;
+  if(changes.size)refreshProjectVisibility([deviceId]);
+  else broadcast('device',serializeDevice(target));
+  return sendJson(res,200,{projectOrder:positions,projects:projectCatalog(),...(changes.size ? {sessions:visibleSessions()} : {})});
 }
 function sessionOptions(body, session, deviceId) {
   const selected = validateOptions(body, catalogs.get(deviceId) || {});
@@ -513,7 +917,12 @@ function importRolloutHistory(session, history) {
   if (history.settings?.model) session.nativeModel = history.settings.model;
   if (history.settings && Object.hasOwn(history.settings, 'effort')) session.nativeEffort = history.settings.effort || null;
   if (history.settings?.at) session.nativeSettingsAt = history.settings.at;
-  if (history.settings?.permission) session.nativePermission = history.settings.permission;
+  if (history.settings?.permission) {
+    session.nativePermission = history.settings.permission;
+    if ((session.source === 'imported' || session.executionOwner === 'desktop') && !session.pendingSend && session.permission && session.permission !== session.nativePermission) {
+      session.permission = null;
+    }
+  }
   if (history.settings?.serviceTier) session.nativeServiceTier=history.settings.serviceTier;
   const settingsChanged = previousSettings !== JSON.stringify([session.nativeModel, session.nativeEffort, session.nativeSettingsAt, session.nativePermission, session.nativeServiceTier]);
   const { items = [], messageCount = null, turnCount = history.turns?.length || 0 } = history;
@@ -556,6 +965,7 @@ function importRolloutHistory(session, history) {
   session.turnCount = turnCount;
   session.messageCount = messageCount;
   session.historyVersion = version;
+  session.liveEventSeq = 0;
   session.historyLoaded = true;
   const current = turns.at(-1);
   if (current) {
@@ -568,6 +978,23 @@ function importRolloutHistory(session, history) {
   applyDesktopRuntime(session,turns);
   if ([...pendingQuestions.values()].some(request=>request.sessionId === session.id && request.question.isBlocking)) session.status='waiting_input';
   if ([...pendingApprovals.values()].some(request=>request.sessionId === session.id)) session.status='waiting_approval';
+  let latestUserAt = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]?.role === 'user' && Number(items[i].at) > 0) { latestUserAt = Number(items[i].at); break; }
+  }
+  if (latestUserAt > 0) session.lastUserMessageAt = Math.max(Number(session.lastUserMessageAt) || 0, latestUserAt);
+  const latestTurn = turns.at(-1);
+  const activeTurn = (session.activeTurnId && turns.find(t => t.id === session.activeTurnId))
+    || (latestTurn && ['inProgress', 'running'].includes(latestTurn.status) ? latestTurn : null);
+  if (BUSY_TURN_STATUSES.has(session.status)) {
+    const authoritativeStart = Number(activeTurn?.startedAt) || Number(session.liveTurn?.startedAt) || 0;
+    if (authoritativeStart > 0) session.activeTurnStartedAt = authoritativeStart;
+    else if (!session.activeTurnStartedAt) session.activeTurnStartedAt = latestUserAt || uuidV7TimestampMs(session.activeTurnId) || session.createdAt || Date.now();
+  } else {
+    session.activeTurnStartedAt = null;
+    const doneAt = Number(latestTurn?.completedAt) || 0;
+    if (doneAt > 0) session.completedAt = Math.max(Number(session.completedAt) || 0, doneAt);
+  }
   session.updatedAt = Math.max(session.updatedAt || 0, ...items.map(item => item.completedAt || item.at || 0));
   publishSession(session);
   releaseQueuedInput(session);
@@ -577,10 +1004,12 @@ function setSessionArchived(session, archived, at = Date.now()) {
   session.archived = archived;
   session.archiveChangedAt = at;
   session.hidden = archived || preferences.hiddenProjects.includes(session.projectId);
+  invalidateBootstrapCache();
 }
 
 function publishSnapshot() {
-  broadcast('snapshot', {devices:[...devices.values()].map(serializeDevice),sessions:visibleSessions(),projects:projectCatalog(),usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()]});
+  invalidateBootstrapCache();
+  broadcast('snapshot', {devices:[...devices.values()].map(serializeDevice),sessions:visibleSessions(),projects:projectCatalog(),usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()].map(compactBootstrapHistoricalUsage),limitRecoverySettings:limitRecovery.settings()});
 }
 
 function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.now()} = {}) {
@@ -596,6 +1025,7 @@ function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.
     cwd: thread?.cwd || null,
     relayProject: thread?.relayProject || null,
     model: thread?.model || null,
+    nativePermission: thread?.nativePermission || null,
     path: thread?.path || null
   }))});
   if (runnerThreadSignatures.get(deviceId) === signature) return;
@@ -603,19 +1033,36 @@ function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.
   let visibilityChanged = false;
   // Preserve project visibility when path-based groups gain Desktop identity.
   // A merged project stays visible if any of its previous groups was visible.
-  const previousHidden=new Set(preferences.hiddenProjects),mappedGroups=new Map();
+  const previousHidden=new Set(preferences.hiddenProjects),mappedGroups=new Map(),duplicateProjects=new Map();
   for(const thread of list)if(thread?.relayProject){
     const id=projectFor(deviceId,thread.cwd,thread.relayProject).id;
     if(!mappedGroups.has(id))mappedGroups.set(id,new Set());
     mappedGroups.get(id).add(projectFor(deviceId,thread.cwd).id);
+    if(thread.relayProject.aliases?.length)duplicateProjects.set(id,projectAliases(deviceId,thread.relayProject));
   }
   const nextHidden=new Set(previousHidden);
+  for(const [id,aliases] of duplicateProjects){
+    if(aliases.some(alias=>!previousHidden.has(alias)))nextHidden.delete(id);
+  }
   for(const [id,aliases] of mappedGroups)if([...aliases].some(alias=>previousHidden.has(alias))){
     if([...aliases].every(alias=>previousHidden.has(alias)))nextHidden.add(id);
     for(const alias of aliases)nextHidden.delete(alias);
   }
-  if(JSON.stringify([...nextHidden])!==JSON.stringify(preferences.hiddenProjects)){
-    preferences.hiddenProjects=[...nextHidden];savePreferences();visibilityChanged=true;
+  const mergedProjectIds=new Map();
+  for(const [id,aliases] of duplicateProjects){
+    for(const alias of aliases){
+      mergedProjectIds.set(alias,id);
+      if(nextHidden.has(id))nextHidden.add(alias);else nextHidden.delete(alias);
+    }
+  }
+  const oldOrder=projectOrderFor(deviceId);
+  const migratedOrder=oldOrder?.some(id=>mergedProjectIds.has(id))
+    ? [...new Set(oldOrder.map(id=>mergedProjectIds.get(id) || id))] : null;
+  visibilityChanged=nextHidden.size!==previousHidden.size || [...nextHidden].some(id=>!previousHidden.has(id));
+  if(visibilityChanged || migratedOrder){
+    const next={...preferences,hiddenProjects:[...nextHidden],...(migratedOrder ? {projectOrders:{...preferences.projectOrders,[deviceId]:migratedOrder}} : {})};
+    savePreferences(next);
+    preferences=next;
   }
   const sessionsByThread = new Map();
   for (const session of sessions.values()) {
@@ -656,10 +1103,14 @@ function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.
         projectCwd: project.cwd,
         desktopProject: thread.relayProject || null,
         model: thread.model || null,
+        nativePermission: thread.nativePermission || null,
         status: threadStatus(thread),
         threadStatus: thread.status?.type || null,
         createdAt: (thread.createdAt || Date.now() / 1000) * 1000,
         updatedAt,
+        activeTurnStartedAt: thread.status?.type === 'active' ? updatedAt : null,
+        lastUserMessageAt: null,
+        completedAt: null,
         events: [],
         initialPrompt: '',
         source: 'imported',
@@ -681,7 +1132,16 @@ function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.
       if (!session.historyLoaded) session.status = threadStatus(thread);
       session.threadStatus = session.executionOwner==='desktop' && session.desktopRuntime ? session.desktopRuntime.status.type : thread.status?.type || null;
       session.threadPath = thread.path || session.threadPath || null;
+      if (thread.nativePermission) {
+        session.nativePermission = thread.nativePermission;
+        if (!session.pendingSend && session.permission && session.permission !== session.nativePermission) session.permission = null;
+      }
       session.updatedAt = Math.max(updatedAt, session.updatedAt || 0);
+      if (session.threadStatus === 'active' && !session.activeTurnStartedAt) {
+        session.activeTurnStartedAt = uuidV7TimestampMs(session.activeTurnId) || updatedAt;
+      } else if (session.threadStatus && session.threadStatus !== 'active' && !BUSY_TURN_STATUSES.has(session.status)) {
+        session.activeTurnStartedAt = null;
+      }
       const statusChanged = previousThreadStatus !== session.threadStatus;
       historyChanged = updatedAt > previousUpdatedAt || statusChanged;
     }
@@ -690,6 +1150,10 @@ function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.
       session.desktopProject=thread.relayProject || null;
       const project=projectFor(deviceId,thread.cwd || session.cwd,session.desktopProject);
       session.projectId=project.id;session.projectName=project.name;session.projectCwd=project.cwd;
+      if (thread.nativePermission) {
+        session.nativePermission = thread.nativePermission;
+        if (session.executionOwner === 'desktop' && !session.pendingSend && session.permission && session.permission !== session.nativePermission) session.permission = null;
+      }
     }
     session.listedThread = true;
     session.hidden = Boolean(session.archived) || preferences.hiddenProjects.includes(session.projectId);
@@ -705,7 +1169,7 @@ function syncThreadList(deviceId, threads, {complete = false, observedAt = Date.
   broadcast('projects', { projects: projectCatalog() });
   updateProjectSubscriptions(deviceId);
   for (const command of historyCommands) queueCommand(deviceId, command);
-  if (visibilityChanged) publishSnapshot();
+  if (visibilityChanged || migratedOrder) publishSnapshot();
 }
 
 function historyWindow(session){return session.historyLimit || performanceSettings(preferences.performance?.[session.deviceId]).historyTurns;}
@@ -716,7 +1180,7 @@ function requestSessionHistory(session, force = false, maxTurns = null) {
   if (session.historyRequested && !force) return false;
   if (session.historyLoaded && !force) return false;
   session.historyRequested = true;
-  session.historyLimit = maxTurns === 'all' ? 'all' : Math.max(1, Math.min(500, Number(maxTurns) || 5));
+  session.historyLimit = maxTurns === 'all' ? 'all' : Math.max(1, Math.min(10_000, Number(maxTurns) || 5));
   queueCommand(session.deviceId, { type: 'readThread', sessionId: session.id, threadId: session.threadId, cwd: session.cwd, path: session.threadPath, force, maxTurns: session.historyLimit,historyRevision:session.historyRevision || 0 });
   return true;
 }
@@ -745,6 +1209,13 @@ function resolveServerRequest(session, requestId, patch = {}) {
   }
 }
 
+function isForbiddenForeignDevice(candidateId, ownerDeviceId) {
+  if (!candidateId || candidateId === ownerDeviceId) return false;
+  if (candidateId === localDeviceId) return true;
+  const existing = devices.get(candidateId);
+  return Boolean(existing && existing.runtime !== 'revoked');
+}
+
 function handleRunnerMessage(deviceId, payload) {
   if(payload.type==='composer_context_reply')return composerRequests.reply(deviceId,payload);
   if(payload.type==='gateway_reply')return gateway.reply(deviceId,payload);
@@ -752,27 +1223,38 @@ function handleRunnerMessage(deviceId, payload) {
   if(payload.type==='device_snapshot'){
     if(!devices.get(deviceId)?.executionRelay)throw new Error('设备尚未启用本地执行服务');
     const snapshot=payload.snapshot;
-    if(!snapshot || !Array.isArray(snapshot.sessions) || !Array.isArray(snapshot.projects) || snapshot.sessions.some(item=>item.deviceId!==deviceId || sessions.has(item.id) && sessions.get(item.id).deviceId!==deviceId) || snapshot.projects.some(item=>item.deviceId!==deviceId))throw new Error('设备快照不属于这台电脑');
+    if(!snapshot || !Array.isArray(snapshot.sessions) || !Array.isArray(snapshot.projects)
+      || snapshot.sessions.some(item=>isForbiddenForeignDevice(item?.deviceId,deviceId) || (item?.deviceId===deviceId && sessions.has(item.id) && sessions.get(item.id).deviceId!==deviceId))
+      || snapshot.projects.some(item=>isForbiddenForeignDevice(item?.deviceId,deviceId)))throw new Error('设备快照不属于这台电脑');
+    const ownSessions=snapshot.sessions.filter(item=>item && item.deviceId===deviceId);
+    const ownProjects=snapshot.projects.filter(item=>item && item.deviceId===deviceId);
     for(const [id,session] of sessions)if(session.deviceId===deviceId)sessions.delete(id);
-    for(const item of snapshot.sessions)sessions.set(item.id,{...item,relayMetadata:item});
-    remoteProjects.set(deviceId,snapshot.projects);
+    for(const item of ownSessions)sessions.set(item.id,{...item,relayMetadata:item});
+    remoteProjects.set(deviceId,ownProjects);
     const info=snapshot.devices?.find(item=>item.id===deviceId);
     if(info)Object.assign(devices.get(deviceId),{nativeDesktop:info.nativeDesktop,capabilities:info.capabilities,cwd:info.cwd});
     for(const usage of snapshot.usages || [])if(usage.deviceId===deviceId)accountUsages.set(deviceId,quotaSummary(usage,deviceId));
-    broadcast('snapshot',{devices:[...devices.values()].map(serializeDevice),sessions:visibleSessions(),projects:projectCatalog(),usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()]});return;
+    for(const history of snapshot.historicalUsages || [])if(history?.deviceId===deviceId)historicalUsages.set(deviceId,history);
+    broadcast('snapshot',{devices:[...devices.values()].map(serializeDevice),sessions:visibleSessions(),projects:projectCatalog(),usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()].map(compactBootstrapHistoricalUsage),limitRecoverySettings:limitRecovery.settings()});return;
   }
   if(payload.type==='device_event'){
     if(!devices.get(deviceId)?.executionRelay)throw new Error('设备尚未启用本地执行服务');
     const {eventType,data}=payload;
     if(eventType==='session'){
-      if(data?.deviceId!==deviceId || sessions.has(data.id) && sessions.get(data.id).deviceId!==deviceId)throw new Error('对话不属于这台电脑');
+      if(isForbiddenForeignDevice(data?.deviceId,deviceId) || (data?.deviceId===deviceId && sessions.has(data.id) && sessions.get(data.id).deviceId!==deviceId))throw new Error('对话不属于这台电脑');
+      if(data?.deviceId!==deviceId)return;
       sessions.set(data.id,{...data,relayMetadata:data});broadcast('session',serializeSession(sessions.get(data.id),false));
     }else if(eventType==='device'){
-      if(data?.id!==deviceId)throw new Error('设备不匹配');Object.assign(devices.get(deviceId),{nativeDesktop:data.nativeDesktop,capabilities:data.capabilities,cwd:data.cwd,performanceSettings:data.performanceSettings});broadcast('device',serializeDevice(devices.get(deviceId)));
+      if(isForbiddenForeignDevice(data?.id,deviceId))throw new Error('设备不匹配');
+      if(data?.id!==deviceId)return;
+      Object.assign(devices.get(deviceId),{nativeDesktop:data.nativeDesktop,capabilities:data.capabilities,cwd:data.cwd,performanceSettings:data.performanceSettings});broadcast('device',serializeDevice(devices.get(deviceId)));
     }else if(eventType==='catalog' || eventType==='account_usage' || eventType==='historical_usage'){
-      if(data?.deviceId!==deviceId)throw new Error('设备不匹配');if(eventType==='catalog')catalogs.set(deviceId,data);else if(eventType==='account_usage'){const usage=quotaSummary(data,deviceId);accountUsages.set(deviceId,usage);broadcast(eventType,usage);return;}else historicalUsages.set(deviceId,data);broadcast(eventType,data);
+      if(isForbiddenForeignDevice(data?.deviceId,deviceId))throw new Error('设备不匹配');
+      if(data?.deviceId!==deviceId)return;
+      if(eventType==='catalog')catalogs.set(deviceId,data);else if(eventType==='account_usage'){const usage=quotaSummary(data,deviceId);accountUsages.set(deviceId,usage);broadcast(eventType,usage);for(const sid of limitRecovery.observeUsageUpdate(deviceId,usage)){const s=sessions.get(sid);if(s)publishSession(s);}handleUsageForSnoozes(deviceId,usage);return;}else{const prev=historicalUsages.get(deviceId);if(data?.status==='ready' && data.updatedAt!==prev?.updatedAt)clearHistoricalRangeCache(deviceId);historicalUsages.set(deviceId,data);}broadcast(eventType,data);
     }else if(eventType==='projects'){
-      if(!Array.isArray(data?.projects) || data.projects.some(item=>item.deviceId!==deviceId))throw new Error('设备不匹配');remoteProjects.set(deviceId,data.projects);broadcast('projects',{projects:projectCatalog()});
+      if(!Array.isArray(data?.projects) || data.projects.some(item=>isForbiddenForeignDevice(item?.deviceId,deviceId)))throw new Error('设备不匹配');
+      remoteProjects.set(deviceId,data.projects.filter(item=>item && item.deviceId===deviceId));broadcast('projects',{projects:projectCatalog()});
     }else if(eventType==='relay' || eventType==='delivery'){
       const owner=sessions.get(data?.sessionId)?.deviceId;if(owner!==deviceId)throw new Error('对话不属于这台电脑');broadcast(eventType,data);
     }
@@ -837,12 +1319,22 @@ function handleRunnerMessage(deviceId, payload) {
     const previous = accountUsages.get(deviceId);
     const usage = payload.usage || {};
     const next = quotaSummary({...usage, ...(usage.error && !usage.reset && previous?.buckets?.length ? {buckets:previous.buckets,updatedAt:previous.updatedAt} : {})},deviceId);
-    if (JSON.stringify(previous) !== JSON.stringify(next)) { accountUsages.set(deviceId,next);broadcast('account_usage',next); }
+    if (JSON.stringify(previous) !== JSON.stringify(next)) {
+      accountUsages.set(deviceId,next);
+      broadcast('account_usage',next);
+      for (const sid of limitRecovery.observeUsageUpdate(deviceId, next)) {
+        const s = sessions.get(sid);
+        if (s) publishSession(s);
+      }
+      handleUsageForSnoozes(deviceId, next);
+    }
     return;
   }
   if(payload.type==='historical_usage') {
     const previous=historicalUsages.get(deviceId),usage=payload.usage || {};
-    const next={...previous,...usage,deviceId};historicalUsages.set(deviceId,next);broadcast('historical_usage',next);return;
+    const next={...previous,...usage,deviceId};
+    if(next.status==='ready' && next.updatedAt!==previous?.updatedAt)clearHistoricalRangeCache(deviceId);
+    historicalUsages.set(deviceId,next);broadcast('historical_usage',next);return;
   }
   if(payload.type==='historical_usage_query') {
     const request=historyRangeRequests.get(payload.requestId);
@@ -868,6 +1360,137 @@ function handleRunnerMessage(deviceId, payload) {
   if (payload.type === 'media') {
     const request = mediaRequests.get(payload.requestId);
     if (request && request.deviceId === deviceId) { mediaRequests.delete(payload.requestId); clearTimeout(request.timer); request.resolve(payload); }
+    return;
+  }
+  if (payload.type === 'prompt_suggestion_reply') {
+    const pending = promptSamplePending.get(payload.requestId);
+    if (pending && pending.deviceId === deviceId) { promptSamplePending.delete(payload.requestId); clearTimeout(pending.timer); }
+    const session = sessions.get(payload.sessionId) || [...sessions.values()].find(s => s.deviceId === deviceId && s.threadId === payload.threadId && !s.hidden);
+    const turnId = payload.turnId || (session ? latestCompletedTurnId(session) : null);
+    const text = payload.skipped ? null : offerablePromptSuggestion(payload.text, { lastUserPrompt: session ? lastUserPromptFor(session) : null });
+    if (!payload.skipped && payload.threadId) {
+      promptSuggestions.set(payload.threadId, turnId, text, { source: payload.source || 'runner' });
+    }
+    if (session && text) {
+      publishSession(session);
+      broadcast('prompt_suggestion', { sessionId: session.id, threadId: session.threadId, turnId: turnId || null, text });
+    }
+    pending?.resolve({
+      threadId: payload.threadId,
+      turnId: turnId || null,
+      text,
+      skipped: payload.skipped || null,
+      needsDesktopRestart: payload.skipped === 'desktop_proxy_needs_restart',
+      cached: false
+    });
+    return;
+  }
+  if (payload.type === 'rewind_reply') {
+    const pending = pendingRewindRequests.get(payload.requestId);
+    if (pending && pending.deviceId === deviceId) { pendingRewindRequests.delete(payload.requestId); clearTimeout(pending.timer); }
+    const session = sessions.get(payload.sessionId);
+    if (payload.ok && session) {
+      if (session.threadId) promptSuggestions.clear(session.threadId);
+      session.historyRevision = (session.historyRevision || 0) + 1;
+      session.liveItems?.clear(); session.liveNotices?.clear(); session.liveResyncIds?.clear(); session.liveTurn = null;
+      for (const reqItem of [...pendingQuestions.values(), ...pendingApprovals.values()]) if (reqItem.sessionId === session.id) resolveServerRequest(session, reqItem.requestId ?? reqItem.id);
+      session.questionItems?.clear(); session.questionResponses?.clear();
+      session.editExcludedTurns = [];
+      session.historyVersion = null;
+      session.activeTurnId = null;
+      session.activeTurnStartedAt = null;
+      session.lastUserMessageAt = null;
+      session.pendingSend = null;
+      session.pendingEdit = null;
+      session.editRecovery = null;
+      session.status = 'synced';
+      importThreadHistory(session, payload.thread);
+      publishSession(session);
+      pending?.resolve({ ok: true, prompt: payload.restoredText ?? '', images: payload.restoredImages || [], session: serializeSession(session, false) });
+    } else {
+      pending?.resolve({ ok: false, error: payload.error || '回退聊天失败。' });
+    }
+    return;
+  }
+  if (payload.type === 'fork_reply') {
+    const pending = pendingForkRequests.get(payload.requestId);
+    if (pending && pending.deviceId === deviceId) { pendingForkRequests.delete(payload.requestId); clearTimeout(pending.timer); }
+    const sourceSession = sessions.get(payload.sessionId);
+    if (payload.ok && payload.thread?.id) {
+      const thread = payload.thread;
+      const forkId = importedSessionId(deviceId, thread.id);
+      let forked = sessions.get(forkId);
+      const cwd = thread.cwd || sourceSession?.cwd || devices.get(deviceId)?.cwd || defaultCwd;
+      const project = projectFor(deviceId, cwd, sourceSession?.desktopProject || thread.relayProject);
+      const now = Date.now();
+      if (!forked) {
+        forked = {
+          id: forkId,
+          title: thread.name || pending?.title || `${sourceSession?.title || '对话'} 分叉`,
+          deviceId,
+          threadId: thread.id,
+          cwd,
+          projectId: project.id,
+          projectName: project.name,
+          projectCwd: project.cwd,
+          desktopProject: sourceSession?.desktopProject || thread.relayProject || null,
+          model: thread.model || sourceSession?.model || null,
+          status: 'synced',
+          threadStatus: thread.status?.type || 'idle',
+          executionOwner: payload.origin === 'desktop' ? 'desktop' : 'runner',
+          createdAt: (thread.createdAt || now / 1000) * 1000,
+          updatedAt: now,
+          events: [],
+          turns: [],
+          initialPrompt: '',
+          source: 'imported',
+          threadPath: thread.path || null,
+          messageCount: null,
+          historyLimit: historyWindow(sourceSession || { deviceId }),
+          historyRequested: false,
+          historyLoaded: false
+        };
+        sessions.set(forked.id, forked);
+      }
+      importThreadHistory(forked, thread);
+      publishSession(forked);
+      publishSnapshot();
+      pending?.resolve({ ok: true, session: serializeSession(forked, false) });
+    } else {
+      pending?.resolve({ ok: false, error: payload.error || '从该回复分叉失败。' });
+    }
+    return;
+  }
+  if (payload.type === 'thread_action_reply') {
+    const pending = pendingThreadActions.get(payload.requestId);
+    if (pending && pending.deviceId === deviceId) { pendingThreadActions.delete(payload.requestId); clearTimeout(pending.timer); }
+    const session = sessions.get(payload.sessionId);
+    if (payload.ok && session) {
+      if (payload.action === 'rename') {
+        if (pending?.title) session.title = pending.title;
+        session.autoTitle = false;
+        publishSession(session);
+        pending?.resolve({ ok: true, session: serializeSession(session, false) });
+      } else if (payload.action === 'archive' || payload.action === 'unarchive') {
+        setSessionArchived(session, payload.action === 'archive');
+        runnerThreadSignatures.delete(deviceId);
+        updateProjectSubscriptions(deviceId);
+        publishSnapshot();
+        pending?.resolve({ ok: true, archived: payload.action === 'archive' });
+      } else if (payload.action === 'delete') {
+        removeSessionLocally(session, deviceId);
+        pending?.resolve({ ok: true, deleted: true, sessionId: session.id, ...(payload.unmaterialized ? { unmaterialized: true } : {}) });
+      } else if (payload.action === 'compact') {
+        publishSession(session);
+        pending?.resolve({ ok: true, compacted: true });
+      } else {
+        pending?.resolve({ ok: true });
+      }
+    } else if (payload.ok && payload.action === 'delete') {
+      pending?.resolve({ ok: true, deleted: true, sessionId: payload.sessionId });
+    } else {
+      pending?.resolve({ ok: false, error: payload.error || '操作失败。', needsDesktopRestart: Boolean(payload.needsDesktopRestart) });
+    }
     return;
   }
   if (payload.type === 'thread_list') return syncThreadList(deviceId, payload.threads, payload);
@@ -900,6 +1523,16 @@ function handleRunnerMessage(deviceId, payload) {
     queueCommand(deviceId, {type:'listThreads'});
     publishSnapshot(); return;
   }
+  if (message.method === 'thread/deleted') {
+    if (session) removeSessionLocally(session, deviceId);
+    else {
+      runnerThreadSignatures.delete(deviceId);
+      updateProjectSubscriptions(deviceId);
+      publishSnapshot();
+    }
+    queueCommand(deviceId, {type:'listThreads'});
+    return;
+  }
   if (session?.hidden && session.source === 'imported') return;
   if (!session) {
     broadcast('relay', { type: 'runner_message', deviceId, message });
@@ -907,6 +1540,16 @@ function handleRunnerMessage(deviceId, payload) {
   }
   if(message.method==='thread/name/updated' && message.params?.threadName?.trim()) {
     session.title=message.params.threadName.trim();session.autoTitle=false;publishSession(session);return;
+  }
+  if (message.method === 'relay/promptSuggestion') {
+    const text = offerablePromptSuggestion(message.params?.text, { lastUserPrompt: lastUserPromptFor(session) });
+    const turnId = message.params?.sourceTurnId || latestCompletedTurnId(session) || null;
+    if (session.threadId && text) {
+      promptSuggestions.set(session.threadId, turnId, text, { source: 'desktop_sniff' });
+      publishSession(session);
+      broadcast('prompt_suggestion', { sessionId: session.id, threadId: session.threadId, turnId, text });
+    }
+    return;
   }
   if(payload.origin==='desktop') {
     if(message.method==='turn/completed' && session.desktopRuntime?.status.type==='active' && session.desktopRuntime.turnId && session.desktopRuntime.turnId!==message.params.turn.id && !payload.desktopRuntime)return;
@@ -923,6 +1566,7 @@ function handleRunnerMessage(deviceId, payload) {
     for(const pending of [...pendingQuestions.values(),...pendingApprovals.values()]) if(pending.sessionId===session.id)resolveServerRequest(session,pending.requestId ?? pending.id);
     session.questionItems?.clear();session.questionResponses?.clear();session.editExcludedTurns=[];
     session.historyVersion=null;session.activeTurnId=null;
+    session.activeTurnStartedAt=null;session.lastUserMessageAt=null;
     if(!session.pendingEdit){session.pendingSend=null;session.status='synced';}
     requestSessionHistory(session,true,historyWindow(session));
     publishSession(session);return;
@@ -933,6 +1577,7 @@ function handleRunnerMessage(deviceId, payload) {
     applyDesktopRuntime(session);
     if (['idle','notLoaded','systemError'].includes(message.params?.status?.type)) {
       for (const request of [...pendingQuestions.values(),...pendingApprovals.values()]) if (request.sessionId === session.id) resolveServerRequest(session,request.requestId ?? request.id);
+      session.activeTurnStartedAt = null;
       applyThreadStatus(session, message.params.status, payload.at || Date.now());
       applyDesktopRuntime(session);
       requestSessionHistory(session,true,historyWindow(session));
@@ -983,6 +1628,7 @@ function handleRunnerMessage(deviceId, payload) {
   if(message.method==='runner/editRolledBack') {
     const pending=session.pendingEdit;
     if(!pending || pending.deliveryId!==message.params.deliveryId)return;
+    if(session.threadId)promptSuggestions.clear(session.threadId);
     const retained=new Set((message.params.thread?.turns || []).map(turn=>turn.id));
     session.editExcludedTurns=[...(session.turns || []),...(session.liveTurn ? [session.liveTurn] : [])].map(turn=>turn.id).filter(id=>!retained.has(id));
     session.liveItems=new Map();session.liveNotices=new Map();session.liveTurn=null;session.liveResyncIds=new Set();
@@ -1034,9 +1680,11 @@ function handleRunnerMessage(deviceId, payload) {
     record(session, { type: 'thread_ready', sessionId: session.id, threadId: session.threadId, at: Date.now() });
     if (session.initialPrompt || session.initialAttachments?.length) {
       const text = session.initialPrompt;
+      const initialContext = Array.isArray(session.initialContext) ? session.initialContext : [];
       session.initialPrompt = '';
+      session.initialContext = [];
       const receipt=Object.values(deliveries.data.requests).find(item=>item.sessionId===session.id && ['queued','dispatched'].includes(item.state));
-      queueCommand(deviceId,{...turnCommand(session,text,session.initialAttachments),...(session.executionMode==='desktop' ? {executionOwner:'desktop'} : {}),...(receipt ? {deliveryId:receipt.id} : {})});
+      queueCommand(deviceId,{...turnCommand(session,text,session.initialAttachments,initialContext),...(session.executionMode==='desktop' ? {executionOwner:'desktop'} : {}),...(receipt ? {deliveryId:receipt.id} : {})});
       session.status = 'running';
       record(session, { type: 'user_message', sessionId: session.id, text, images: (session.initialAttachments || []).map(({ dataUrl, ...image }) => image), at: Date.now() });
       session.initialAttachments = [];
@@ -1067,19 +1715,46 @@ function handleRunnerMessage(deviceId, payload) {
     record(session, { type: 'approval_request', sessionId: session.id, request: approval, at: Date.now() });
   }
 
-  if (message.method === 'turn/started') { session.activeTurnId=message.params?.turn?.id;session.status = 'running'; session.pendingSend = null;session.pendingEdit=null;session.editRecovery=null; session.executionOwner = payload.origin === 'desktop' ? 'desktop' : 'runner'; updateDelivery(session,'accepted'); }
+  if (message.method === 'turn/started') {
+    const wasBusy = BUSY_TURN_STATUSES.has(session.status);
+    session.activeTurnId = message.params?.turn?.id;
+    session.status = 'running';
+    if (!wasBusy || !session.activeTurnStartedAt) session.activeTurnStartedAt = payload.at || Date.now();
+    session.pendingSend = null;
+    session.pendingEdit = null;
+    session.editRecovery = null;
+    session.executionOwner = payload.origin === 'desktop' ? 'desktop' : 'runner';
+    updateDelivery(session,'accepted');
+  }
   if (message.method === 'runner/desktopAccepted') { session.executionOwner = 'desktop'; session.pendingSend = null; if(message.params?.action==='edit' && session.pendingEdit?.deliveryId===message.params.deliveryId){session.pendingEdit=null;session.editRecovery=null;if(message.params.result?.turn?.id)session.activeTurnId=message.params.result.turn.id;} if (!['waiting_input','waiting_approval'].includes(session.status)) session.status = 'running'; updateDelivery(session,'accepted'); }
   if (message.method === 'runner/steerAccepted') { session.pendingSend = null; updateDelivery(session,'accepted'); }
-  if (message.method === 'turn/started') session.activeTurnId = message.params?.turn?.id;
   if (message.method === 'turn/completed') {
     session.status = message.params?.turn?.status === 'failed' ? 'failed' : message.params?.turn?.status === 'interrupted' ? 'interrupted' : 'done';
     session.completedAt = Date.now();
+    session.activeTurnStartedAt = null;
     for (const request of [...pendingQuestions.values(),...pendingApprovals.values()]) if (request.sessionId === session.id) resolveServerRequest(session,request.requestId ?? request.id);
+    if (session.status === 'failed') {
+      const errText = message.params?.turn?.error?.message || (typeof message.params?.turn?.error === 'string' ? message.params.turn.error : '');
+      const lr = limitRecovery.observeSessionFailure(session, errText, accountUsages.get(deviceId));
+      if (lr.detected) queueCommand(deviceId, { type: 'readUsage' });
+    } else if (session.status === 'done') {
+      limitRecovery.clearSession(session.id);
+      scheduleAutoPromptSuggestion(session, message.params?.turn?.id || null);
+    }
     session.activeTurnId = null;
   }
-  if (message.method === 'error' || message.method === 'runner/error') { session.status = message.params?.willRetry ? 'running' : 'failed'; if (session.status === 'failed') session.completedAt = Date.now(); }
+  if (message.method === 'error' || message.method === 'runner/error') {
+    session.status = message.params?.willRetry ? 'running' : 'failed';
+    if (session.status === 'failed') {
+      session.completedAt = Date.now();
+      session.activeTurnStartedAt = null;
+      const errText = message.params?.error?.message || message.params?.message || '';
+      const lr = limitRecovery.observeSessionFailure(session, errText, accountUsages.get(deviceId));
+      if (lr.detected) queueCommand(deviceId, { type: 'readUsage' });
+    }
+  }
   if (message.method === 'runner/error') { if(!message.params?.ambiguous)session.pendingSend = null; updateDelivery(session,message.params?.ambiguous ? 'uncertain' : 'failed',message.params?.message); }
-  if (message.method === 'turn/interrupt') { session.status = 'interrupted'; session.completedAt = Date.now(); }
+  if (message.method === 'turn/interrupt') { session.status = 'interrupted'; session.completedAt = Date.now(); session.activeTurnStartedAt = null; }
 
   const at = payload.at || Date.now();
   if (payload.origin === 'desktop') {
@@ -1099,7 +1774,8 @@ function handleRunnerMessage(deviceId, payload) {
         return;
       }
       const old = session.events.findLast(event => event.type === 'user_message' && event.text === item.text && (!event.turnId || event.turnId === message.params.turnId) && (event.id === item.id || Math.abs(event.at-at) < 30000));
-      if (old) { old.id = item.id; old.turnId = message.params.turnId; }
+      session.lastUserMessageAt = Math.max(Number(session.lastUserMessageAt) || 0, at);
+      if (old) { old.id = item.id; old.turnId = message.params.turnId; session.liveEventSeq = (session.liveEventSeq || 0) + 1; }
       else record(session,{type:'user_message',sessionId:session.id,id:item.id,turnId:message.params.turnId,text:item.text,images:item.images,at});
       publishSession(session); return;
     }
@@ -1155,6 +1831,56 @@ function runnerConnect(req, res, deviceId) {
   res.on('close', close);
 }
 
+function removeSessionLocally(session, deviceId = session?.deviceId) {
+  if (!session) return;
+  sessions.delete(session.id);
+  invalidateBootstrapCache();
+  setSessionPinned(preferences, session.id, false);
+  setSessionSettled(preferences, session.id, false);
+  setSessionSnooze(preferences, session.id, null);
+  savePreferences();
+  if (deviceId) {
+    runnerThreadSignatures.delete(deviceId);
+    updateProjectSubscriptions(deviceId);
+  }
+  publishSnapshot();
+}
+
+function dispatchThreadAction(res, session, action, extra = {}) {
+  const requestId = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      const pending = pendingThreadActions.get(requestId);
+      if (!pending) return;
+      pendingThreadActions.delete(requestId);
+      clearTimeout(pending.timer);
+      resolve({ ok: false, error: '连接已断开。' });
+    };
+    const timer = setTimeout(() => {
+      pendingThreadActions.delete(requestId);
+      res.off('close', cancel);
+      reject(new Error('操作超时，请稍后刷新查看。'));
+    }, 25000);
+    res.once('close', cancel);
+    pendingThreadActions.set(requestId, {
+      deviceId: session.deviceId,
+      action,
+      title: extra.title,
+      timer,
+      resolve: val => { res.off('close', cancel); resolve(val); }
+    });
+    queueCommand(session.deviceId, {
+      type: 'threadAction',
+      requestId,
+      sessionId: session.id,
+      threadId: session.threadId,
+      action,
+      ...(extra.title !== undefined ? { title: extra.title } : {}),
+      ...(usesDesktop(session) ? { executionOwner: 'desktop' } : {})
+    });
+  });
+}
+
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   let pathname = url.pathname;
@@ -1172,46 +1898,210 @@ async function route(req, res) {
     const {path:filename,...manifest}=release;
     return sendJson(res,200,manifest);
   }
+  if(['/u','/u.json','/u.exe','/api/connector-updates/source','/api/connector-updates/installer'].includes(pathname)){
+    res.setHeader('Cache-Control','no-store');
+    if(req.method!=='GET')return sendError(res,405,'更新入口只支持 GET 读取');
+    if(!lanUpdateRequest(req) && !browserAccess.authorized(req))return sendError(res,403,'仅允许局域网或已授权浏览器访问');
+    if(pathname==='/u.json' || pathname==='/api/connector-updates/source'){
+      let savedKey;
+      try{savedKey=JSON.parse(fs.readFileSync(path.join(dataDir,'release-signing-key.json'),'utf8'));}
+      catch{return sendError(res,404,'尚未生成发布签名密钥');}
+      if(typeof savedKey?.publicKey!=='string' || !savedKey.publicKey)return sendError(res,404,'发布签名公钥无效');
+      const payload=JSON.stringify({schema:1,publicKey:savedKey.publicKey,urls:publisherUrls(port),sequence:1},null,2)+'\n';
+      const headers={'content-type':'application/json; charset=utf-8','cache-control':'no-store'};
+      if(url.searchParams.get('download')==='1')headers['content-disposition']='attachment; filename="update-source.json"';
+      res.writeHead(200,headers);
+      return res.end(payload);
+    }
+    const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
+    const setupName='CodexRemote-Setup-v'+pkg.version+'-win-x64.exe';
+    const setupFile=path.join(dataDir,'releases',setupName);
+    if(pathname==='/u.exe' || pathname==='/api/connector-updates/installer'){
+      let info;
+      try{info=fs.statSync(setupFile);if(!info.isFile())throw new Error('not file');}
+      catch{return sendError(res,404,'尚未构建安装器 EXE');}
+      const stream=fs.createReadStream(setupFile);
+      stream.on('error',()=>{if(!res.headersSent)sendError(res,500,'安装器无法读取');else res.destroy();});
+      res.writeHead(200,{'content-type':'application/octet-stream','content-length':info.size,'content-disposition':'attachment; filename="'+setupName+'"','cache-control':'no-store'});
+      res.on('close',()=>stream.destroy());
+      return stream.pipe(res);
+    }
+    const release=await readRelease(root,dataDir).catch(()=>null);
+    const hasSetup=fs.existsSync(setupFile);
+    const lanList=publisherUrls(port);
+    const preferredOrigin=lanList.find(u=>/^http:\/\/(?:192\.168|10\.|172\.)/.test(u)) || lanList[0] || ('http://127.0.0.1:'+port);
+    const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));
+    const cmd='irm '+preferredOrigin+'/u.json -OutFile state\\update-source.json';
+    const html=`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CodexRemote 更新下载</title>
+<style>
+  :root{color-scheme:dark;background:#0a0a0c;color:#eceef2}
+  body{margin:0;padding:28px 18px;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;box-sizing:border-box}
+  .card{width:min(460px,100%);background:#141416;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:24px;box-sizing:border-box;display:grid;gap:16px}
+  h1{margin:0;font-size:20px}
+  .meta{color:#8b919d;font-size:13px;margin:0}
+  .btn{display:flex;align-items:center;justify-content:center;min-height:48px;padding:0 16px;border-radius:10px;border:1px solid rgba(255,255,255,.12);background:#222227;color:#eceef2;text-decoration:none;font-weight:600;font-size:15px;cursor:pointer}
+  .btn.primary{background:#3b82f6;border-color:#3b82f6;color:#fff}
+  .btn:hover{filter:brightness(1.08)}
+  .cmd{background:#0b0c10;border:1px solid rgba(255,255,255,.09);border-radius:10px;padding:12px;font:12.5px/1.5 ui-monospace,Consolas,monospace;word-break:break-all;color:#cbd5e1}
+  .row{display:grid;gap:8px}
+  small{color:#8b919d;font-size:12px}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div>
+      <h1>CodexRemote 快捷更新</h1>
+      <p class="meta">当前版本：${esc(pkg.version)}${release?.version ? '（'+esc(release.version)+'）' : ''}</p>
+    </div>
+    <div class="row">
+      ${hasSetup ? `<a class="btn primary" href="/u.exe">直接下载新版安装器 EXE</a>` : `<span class="meta">尚未生成安装器 EXE</span>`}
+      <small>下载后直接双击覆盖升级，原有对话与配置均保留。</small>
+    </div>
+    <div class="row">
+      <a class="btn" href="/u.json?download=1">下载 update-source.json</a>
+      <small>放入笔记本 CodexRemote 目录的 state\\ 下覆盖，再点管理 App「检查更新 → 更新应用」。</small>
+    </div>
+    <div class="row">
+      <div class="cmd" id="psCmd">${esc(cmd)}</div>
+      <button class="btn" type="button" id="copyBtn">复制 PowerShell 一行命令</button>
+    </div>
+  </main>
+  <script>
+    document.getElementById('copyBtn').onclick=async function(){
+      var text=document.getElementById('psCmd').textContent;
+      try{await navigator.clipboard.writeText(text);this.textContent='已复制';}
+      catch{var r=document.createRange();r.selectNodeContents(document.getElementById('psCmd'));var s=getSelection();s.removeAllRanges();s.addRange(r);this.textContent='已选中，按 Ctrl+C 复制';}
+    };
+  </script>
+</body>
+</html>`;
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+    return res.end(html);
+  }
   const scopedUpload=pathname.match(/^\/api\/devices\/([^/]+)\/(uploads\/.*)$/);
   if(executionNode && scopedUpload && decodeURIComponent(scopedUpload[1])===localDeviceId)pathname='/api/'+scopedUpload[2];
 
+  if (t3NativeProxy.isT3ProxyHttpPath(req, pathname, url)) {
+    return await t3NativeProxy.handleHttp(req, res, pathname, url);
+  }
+
+  const maybeRenewBrowserCookie = (request, response) => {
+    if (isLocalBrowser(request)) return;
+    const device = browserAccess.deviceFor(request, { touch: false });
+    const cookie = device && browserAccess.renewal(request, device);
+    if (cookie) response.appendHeader('Set-Cookie', cookie);
+  };
+  const connectorHubUrls = () => {
+    const external = browserAccess.externalOrigin();
+    let lanUrls = [];
+    try { lanUrls = publisherUrls(port); } catch {}
+    const tailscaleUrls = lanUrls.filter(u => /^http:\/\/100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(u));
+    const privateLanUrls = lanUrls.filter(u => /^http:\/\/(?:192\.168|10\.|172\.(?:1[6-9]|2\d|3[01]))\./.test(u));
+    return [...new Set([...privateLanUrls, ...(external ? [external] : []), ...tailscaleUrls, ...lanUrls])].filter(u => !/^http:\/\/127\./.test(u));
+  };
   if (pathname.startsWith('/api/') && !pathname.startsWith('/api/runner/')) {
     res.setHeader('Cache-Control','no-store');
     if (!browserAccess.sameOrigin(req)) return sendError(res,403,'访问来源不匹配，请使用电脑上显示的 Relay 地址。');
-    if (pathname === '/api/access' && req.method === 'GET') return sendJson(res,200,{ required:!browserAccess.authorized(req), local:isLocalBrowser(req) });
+    if (pathname === '/api/access' && req.method === 'GET') {
+      const access = browserAccessState(req);
+      if (!access.required) maybeRenewBrowserCookie(req, res);
+      return sendJson(res,200,access);
+    }
     if(pathname==='/api/access/lan' && ['GET','POST'].includes(req.method)){
       if(!isLocalBrowser(req))return sendError(res,403,'局域网开关只能在电脑本机操作。');
       if(req.method==='GET')return sendJson(res,200,lanAccess.status());
       const body=await parseBody(req);if(typeof body.enabled!=='boolean')return sendError(res,400,'局域网开关无效。');
-      if(!['127.0.0.1','::1','localhost'].includes(host))return sendError(res,409,'当前 HOST 显式开放了网络监听，请先移除该设置并重启服务，再使用局域网开关。');
+      if(!loopbackOnly)return sendError(res,409,'当前 HOST 显式开放了网络监听，请先移除该设置并重启服务，再使用局域网开关。');
       try{return sendJson(res,200,await lanAccess.set(body.enabled));}catch(error){return sendError(res,409,error.message);}
     }
     if(pathname==='/api/connector/enroll' && req.method==='POST'){
-      try{const enrolled=connectorAccess.enroll(await parseBody(req),req.socket.remoteAddress);if(!devices.has(enrolled.id))addDevice({id:enrolled.id,name:enrolled.name,platform:'Windows · 远程',kind:'remote'});broadcast('device',serializeDevice(devices.get(enrolled.id)));return sendJson(res,201,enrolled);}
+      try{const enrolled=connectorAccess.enroll(await parseBody(req),req.socket.remoteAddress);if(!devices.has(enrolled.id))addDevice({id:enrolled.id,name:enrolled.name,platform:'Windows · 远程',kind:'remote'});broadcast('device',serializeDevice(devices.get(enrolled.id)));return sendJson(res,201,{...enrolled,urls:connectorHubUrls()});}
       catch(error){return sendError(res,error.status || 400,error.message);}
     }
+    if(pathname==='/api/hub-link' && ['GET','POST','DELETE'].includes(req.method)){
+      if(!isLocalBrowser(req))return sendError(res,403,'主电脑互联只能在电脑本机操作。');
+      const readSuggestedUrls=async()=>{
+        try{
+          const raw=await fs.promises.readFile(path.join(dataDir,'update-source.json'),'utf8');
+          const cfg=JSON.parse(raw.replace(/^\ufeff/,''));
+          return Array.isArray(cfg?.urls)?cfg.urls.filter(u=>typeof u==='string' && !/^http:\/\/127\./.test(u)):[];
+        }catch{return [];}
+      };
+      if(req.method==='GET'){
+        const saved=await readHubLink(dataDir).catch(()=>null);
+        const suggestedUrls=await readSuggestedUrls();
+        const mode=process.env.CODEX_RELAY_CONNECTION_MODE || 'local';
+        const reloadingSupported=process.env.CODEX_RELAY_EXECUTION_NODE==='1';
+        if(saved){
+          return sendJson(res,200,{linked:true,id:saved.id,name:saved.name,servers:saved.servers,port:saved.port,suggestedUrls,mode,reloadingSupported});
+        }
+        return sendJson(res,200,{linked:false,suggestedUrls,mode,name:process.env.CODEX_RELAY_LOCAL_DEVICE_NAME || os.hostname(),reloadingSupported});
+      }
+      if(req.method==='POST'){
+        try{
+          const body=await parseBody(req);
+          let servers=typeof body.server==='string' && body.server.trim()
+            ? body.server.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean)
+            : [];
+          if(!servers.length)servers=await readSuggestedUrls();
+          const linked=await enrollWithHub({
+            servers,
+            code:String(body.code || '').trim(),
+            name:String(body.name || process.env.CODEX_RELAY_LOCAL_DEVICE_NAME || os.hostname()).trim(),
+            cwd:defaultCwd,
+            port,
+            mergeHubUrls:true
+          });
+          await saveHubLink(dataDir,linked);
+          return sendJson(res,200,{ok:true,id:linked.id,name:linked.name,servers:linked.servers,reloading:process.env.CODEX_RELAY_EXECUTION_NODE==='1'});
+        }catch(error){return sendError(res,error.status || 400,error.message);}
+      }
+      await removeHubLink(dataDir);
+      return sendJson(res,200,{ok:true,reloading:process.env.CODEX_RELAY_EXECUTION_NODE==='1'});
+    }
     if (pathname === '/api/bootstrap' && req.method === 'GET') {
-      const access = { required: !browserAccess.authorized(req), local: isLocalBrowser(req) };
-      return sendJson(res, 200, access.required ? { access } : {
-        access, devices: [...devices.values()].map(serializeDevice), sessions: visibleSessions(), projects: projectCatalog(), usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()]
-      });
+      const access = browserAccessState(req);
+      if (access.required) return sendJson(res, 200, { access });
+      maybeRenewBrowserCookie(req, res);
+      const cacheKey = access.local ? 'local' : access.privacyMode ? 'remote-privacy' : 'remote';
+      let entry = bootstrapCache.get(cacheKey);
+      if (!entry || Date.now() - entry.createdAt > 1000) {
+        entry = await packJsonEntry({
+          access, devices: [...devices.values()].map(serializeDevice), sessions: visibleSessions(), projects: projectCatalog(), usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()].map(compactBootstrapHistoricalUsage),limitRecoverySettings:limitRecovery.settings(),promptSuggestionsEnabled:promptSuggestionsEnabled()
+        }, 4);
+        bootstrapCache.set(cacheKey, entry);
+      }
+      return sendPrecompressedJson(req, res, entry, { cacheControl: 'no-store', enableEtag: !access.privacyMode });
     }
     if (pathname === '/api/access/pair' && req.method === 'POST') {
       const body=await parseBody(req);
       if(body.deviceName!=null && (typeof body.deviceName!=='string' || body.deviceName.length>80))return sendError(res,400,'设备名称最多 80 个字符。');
       let computerName;
       if(body.computerName!=null && body.computerName!=='')try{computerName=deviceName(body.computerName);}catch(error){return sendError(res,400,error.message);}
-      const result = browserAccess.pair(req,body.code,body.deviceName);
+      const result = browserAccess.pair(req,body.code,body.deviceName,{privacyMode:Boolean(body.privacyMode)});
       if (result.error) return sendError(res,result.status,result.error);
       if(computerName)renameComputer(localDeviceId,computerName);
       res.setHeader('Set-Cookie',result.cookie); res.setHeader('Cache-Control','no-store');
-      return sendJson(res,200,{ok:true});
+      return sendJson(res,200,{ok:true,...(result.privacyMode ? {privacyMode:true} : {})});
     }
     if (pathname === '/api/phone' && req.method === 'GET' || pathname === '/api/access/code' && req.method === 'POST') {
       if (!isLocalBrowser(req)) return sendError(res,403,'请在电脑本机查看手机配对码。');
       res.setHeader('Cache-Control','no-store');
+      const body = pathname === '/api/access/code' ? await parseBody(req).catch(() => ({})) : {};
+      const privacyMode = typeof body.privacyMode === 'boolean' ? body.privacyMode : undefined;
+      const rotate = pathname === '/api/access/code' ? !(body.rotate === false && typeof body.privacyMode === 'boolean') : false;
       const lan=lanAccess.status();
-      return sendJson(res,200,{...browserAccess.pairingInfo(port,lan.lanEnabled,{rotate:pathname==='/api/access/code'}),...lan});
+      return sendJson(res,200,{...browserAccess.pairingInfo(port,lan.lanEnabled,{rotate,privacyMode}),...lan});
+    }
+    if (pathname === '/api/access/devices/prune' && req.method === 'POST') {
+      if (!isLocalBrowser(req)) return sendError(res,403,'设备授权只能在电脑本机管理。');
+      browserAccess.pruneDevices();
+      return sendJson(res,200,{devices:browserAccess.listDevices()});
     }
     const browserDeviceRoute=pathname.match(/^\/api\/access\/devices(?:\/([a-f0-9-]{36}))?$/);
     if(browserDeviceRoute){
@@ -1219,7 +2109,22 @@ async function route(req, res) {
       const id=browserDeviceRoute[1];
       if(req.method==='GET' && !id)return sendJson(res,200,{devices:browserAccess.listDevices()});
       if(req.method==='PATCH' && id){
-        try {if(!browserAccess.renameDevice(id,(await parseBody(req)).name))return sendError(res,404,'设备授权不存在。');}
+        try {
+          const body = await parseBody(req);
+          const hasName = body.name !== undefined;
+          const hasPrivacy = typeof body.privacyMode === 'boolean';
+          if (!hasName && !hasPrivacy) return sendError(res,400,'请提供需要修改的设备信息。');
+          if (hasName && !browserAccess.renameDevice(id,body.name)) return sendError(res,404,'设备授权不存在。');
+          if (hasPrivacy) {
+            if (!browserAccess.setDevicePrivacy(id,body.privacyMode)) return sendError(res,404,'设备授权不存在。');
+            invalidateBootstrapCache();
+            for (const [subRes, subReq] of subscribers) {
+              if (browserAccess.deviceFor(subReq,{touch:false})?.id === id) {
+                writeSse(subRes,'privacy_mode',{privacyMode:body.privacyMode});
+              }
+            }
+          }
+        }
         catch(error){return sendError(res,400,error.message);}
       }else if(req.method==='DELETE'){
         if(id){if(!browserAccess.revokeDevice(id))return sendError(res,404,'设备授权不存在。');}
@@ -1229,6 +2134,18 @@ async function route(req, res) {
       return sendJson(res,200,{devices:browserAccess.listDevices()});
     }
     if (!browserAccess.authorized(req)) return sendError(res,401,'请先使用电脑上的配对码连接。');
+    if (pathname === '/api/access/logout' && req.method === 'POST') {
+      if (isLocalBrowser(req)) return sendError(res,400,'本机访问无需退出配对。');
+      const grant = browserAccess.deviceFor(req,{touch:false});
+      if (!grant) return sendError(res,401,'请先使用电脑上的配对码连接。');
+      browserAccess.revokeDevice(grant.id);
+      removeUnauthorizedSubscribers({clearDeviceIds:new Set([grant.id])});
+      res.setHeader('Set-Cookie',browserAccess.clearCookieFor(req));
+      res.setHeader('Cache-Control','no-store');
+      if (browserAccess.secureRequest(req)) res.setHeader('Clear-Site-Data','"cache", "cookies", "storage"');
+      return sendJson(res,200,{ok:true,cleared:true});
+    }
+    maybeRenewBrowserCookie(req, res);
     if(['/api/notifications/push','/api/notifications/push/test','/api/notifications/push/status'].includes(pathname)){
       const grant=browserAccess.deviceFor(req,{touch:false}),owner=grant?.id||'$local';
       try{
@@ -1286,8 +2203,235 @@ async function route(req, res) {
       }
       return sendError(res, 405, '不支持的 ChatGPT 对话操作。');
     }
+    if (pathname === '/api/t3/status' && req.method === 'GET') {
+      return sendJson(res, 200, { ...(await t3Bridge.getStatus()), fullUiUrl: fullT3UiUrl(req) });
+    }
+    if (pathname === '/api/t3/bootstrap' && req.method === 'GET') {
+      const force = url.searchParams.get('force') === '1';
+      return sendJson(res, 200, { ...(await t3Bridge.bootstrap({ force })), fullUiUrl: fullT3UiUrl(req) });
+    }
+    if (pathname === '/api/t3/events' && req.method === 'GET') {
+      const threadId = url.searchParams.get('threadId') || null;
+      const skipShell = url.searchParams.get('skipShell') === '1';
+      const shellSeq = url.searchParams.get('shellSeq');
+      const skipProjection = url.searchParams.get('skipProjection') === '1';
+      const projSig = url.searchParams.get('projSig');
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+      res.write(': t3 connected\n\n');
+      const unsubscribe = t3Bridge.subscribeClient({
+        threadId,
+        skipShell,
+        shellSeq,
+        skipProjection,
+        projSig,
+        send: (event, data) => {
+          if (!writeSse(res, event, data)) {
+            t3Subscribers.delete(res);
+            unsubscribe();
+          }
+        }
+      });
+      t3Subscribers.set(res, { req, unsubscribe });
+      const close = () => {
+        t3Subscribers.delete(res);
+        unsubscribe();
+      };
+      req.on('close', close);
+      res.on('close', close);
+      return;
+    }
+    if (pathname === '/api/t3/threads' && req.method === 'POST') {
+      try {
+        const body = await parseBody(req);
+        const attachments = parseT3ImageAttachments(body.attachments);
+        const result = await t3Bridge.createThread({
+          projectId: body.projectId,
+          title: body.title,
+          modelSelection: body.modelSelection,
+          runtimeMode: body.runtimeMode,
+          interactionMode: body.interactionMode,
+          text: body.text,
+          attachments
+        });
+        return sendJson(res, 201, result);
+      } catch (error) {
+        const status = /请选择|无效|不能超过|最多|请输入/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3AttachmentRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/attachments\/([^/]+)$/);
+    if (t3AttachmentRoute && ['GET', 'HEAD'].includes(req.method)) {
+      const threadId = decodeURIComponent(t3AttachmentRoute[1]);
+      const attachmentId = decodeURIComponent(t3AttachmentRoute[2]);
+      const found = await t3Bridge.resolveAttachmentImage(threadId, attachmentId);
+      if (!found) return sendError(res, 404, '附件图片不存在或暂无法读取。');
+      return serveImageBytes(req, res, url, found, { noStore: browserAccess.isPrivacyDevice(req) });
+    }
+    const t3LocalImageRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/local-image$/);
+    if (t3LocalImageRoute && ['GET', 'HEAD'].includes(req.method)) {
+      const threadId = decodeURIComponent(t3LocalImageRoute[1]);
+      const ref = t3Bridge.isReferencedLocalImage(threadId, url.searchParams.get('path'));
+      if (!ref) return sendError(res, 403, '图片未被此对话引用。');
+      try {
+        const stat = fs.statSync(ref.filePath);
+        if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return sendError(res, 404, '图片不存在或过大。');
+        return serveImageBytes(req, res, url, { bytes: fs.readFileSync(ref.filePath), mime: ref.mime, name: path.basename(ref.filePath) }, { noStore: browserAccess.isPrivacyDevice(req) });
+      } catch {
+        return sendError(res, 404, '图片文件不存在。');
+      }
+    }
+    const t3ActionRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/(messages|stop)$/);
+    if (t3ActionRoute && req.method === 'POST') {
+      const threadId = decodeURIComponent(t3ActionRoute[1]);
+      const action = t3ActionRoute[2];
+      try {
+        if (action === 'stop') return sendJson(res, 202, await t3Bridge.stopThread(threadId));
+        const body = await parseBody(req);
+        const attachments = parseT3ImageAttachments(body.attachments);
+        const result = await t3Bridge.sendMessage(threadId, {
+          text: body.text,
+          modelSelection: body.modelSelection,
+          runtimeMode: body.runtimeMode,
+          interactionMode: body.interactionMode,
+          dispatchMode: body.dispatchMode,
+          attachments
+        });
+        return sendJson(res, 202, result);
+      } catch (error) {
+        const status = /请输入|无效|不能超过|最多/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3RequestRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/requests\/([^/]+)$/);
+    if (t3RequestRoute && req.method === 'POST') {
+      const threadId = decodeURIComponent(t3RequestRoute[1]);
+      const requestId = decodeURIComponent(t3RequestRoute[2]);
+      try {
+        const body = await parseBody(req);
+        let attachmentsByQuestionId;
+        if (body.attachmentsByQuestionId && typeof body.attachmentsByQuestionId === 'object' && !Array.isArray(body.attachmentsByQuestionId)) {
+          attachmentsByQuestionId = {};
+          for (const [qId, list] of Object.entries(body.attachmentsByQuestionId)) {
+            if (!Array.isArray(list) || !list.length) continue;
+            attachmentsByQuestionId[qId] = parseT3ImageAttachments(list);
+          }
+        }
+        const result = await t3Bridge.respondRequest(threadId, requestId, {
+          decision: body.decision,
+          feedback: body.feedback,
+          answers: body.answers,
+          ...(attachmentsByQuestionId && Object.keys(attachmentsByQuestionId).length ? { attachmentsByQuestionId } : {})
+        });
+        return sendJson(res, 202, result);
+      } catch (error) {
+        const status = /不支持|请提供/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3RelationsRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/relations$/);
+    if (t3RelationsRoute && req.method === 'GET') {
+      const threadId = decodeURIComponent(t3RelationsRoute[1]);
+      try {
+        return sendJson(res, 200, await t3Bridge.getThreadRelations(threadId, { includeGit: url.searchParams.get('git') !== '0' }));
+      } catch (error) {
+        const status = /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3GitDiffRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/git-diff$/);
+    if (t3GitDiffRoute && req.method === 'GET') {
+      const threadId = decodeURIComponent(t3GitDiffRoute[1]);
+      const filePath = url.searchParams.get('path') || null;
+      try {
+        return sendJson(res, 200, await t3Bridge.getThreadGitDiff(threadId, { filePath }));
+      } catch (error) {
+        const status = /无效|超出/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3ForkRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/fork$/);
+    if (t3ForkRoute && req.method === 'POST') {
+      const threadId = decodeURIComponent(t3ForkRoute[1]);
+      try {
+        const body = await parseBody(req);
+        const result = await t3Bridge.forkThread(threadId, {
+          title: body?.title,
+          sideChat: body?.sideChat !== false
+        });
+        return sendJson(res, 201, result);
+      } catch (error) {
+        const status = /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3SettleRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/settle$/);
+    if (t3SettleRoute && req.method === 'POST') {
+      const threadId = decodeURIComponent(t3SettleRoute[1]);
+      try {
+        const body = await parseBody(req);
+        const result = await t3Bridge.setThreadSettled(threadId, Boolean(body.settled));
+        return sendJson(res, 200, result);
+      } catch (error) {
+        const status = /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3SettingsRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/settings$/);
+    if (t3SettingsRoute && req.method === 'PATCH') {
+      const threadId = decodeURIComponent(t3SettingsRoute[1]);
+      try {
+        const body = await parseBody(req);
+        const result = await t3Bridge.updateThreadSettings(threadId, {
+          modelSelection: body?.modelSelection,
+          runtimeMode: body?.runtimeMode,
+          interactionMode: body?.interactionMode
+        });
+        return sendJson(res, 200, result);
+      } catch (error) {
+        const status = /无效|不支持/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3LimitRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)\/limit-recovery$/);
+    if (t3LimitRoute && req.method === 'POST') {
+      const threadId = decodeURIComponent(t3LimitRoute[1]);
+      try {
+        const body = await parseBody(req);
+        const result = await t3Bridge.setLimitRecovery(threadId, {
+          runId: body?.runId,
+          resetAt: body?.resetAt,
+          autoResume: Boolean(body?.autoResume)
+        });
+        return sendJson(res, 200, result);
+      } catch (error) {
+        const status = /无效/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    const t3ThreadRoute = pathname.match(/^\/api\/t3\/threads\/([^/]+)$/);
+    if (t3ThreadRoute && req.method === 'DELETE') {
+      const threadId = decodeURIComponent(t3ThreadRoute[1]);
+      try {
+        const result = await t3Bridge.deleteThread(threadId);
+        return sendJson(res, 200, result);
+      } catch (error) {
+        const status = /无效/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
+    if (t3ThreadRoute && req.method === 'GET') {
+      const threadId = decodeURIComponent(t3ThreadRoute[1]);
+      try {
+        const projection = await t3Bridge.getThread(threadId);
+        if (!projection.thread) return sendError(res, 404, '找不到该 T3 对话。');
+        return sendJson(res, 200, { ...projection, fullUiUrl: fullT3UiUrl(req) });
+      } catch (error) {
+        const status = /not found|找不到/i.test(error.message) ? 404 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+        return sendError(res, status, error.message);
+      }
+    }
   }
-  if(await agentTasksHttp(req,res,pathname,{tasks:agentTasks,parseBody,sendJson,sendError}))return;
+  if(await agentTasksHttp(req,res,pathname,{tasks:agentTasks,resolveProject:localAgentProject,parseBody,sendJson,sendError}))return;
   if(pathname.startsWith('/api/network-check/') && await networkCheck(req,res,pathname))return;
   if(pathname==='/api/maintenance' && req.method==='GET'){
     const id=url.searchParams.get('requestId');if(id&&!maintenanceId(id))return sendError(res,400,'无效的重启请求编号。');
@@ -1303,7 +2447,10 @@ async function route(req, res) {
   }
   if(pathname==='/api/connectors' && req.method==='GET'){
     const release=await readRelease(root,dataDir);
-    return sendJson(res,200,{local:isLocalBrowser(req),mode:process.env.CODEX_RELAY_CONNECTION_MODE || 'local',url:browserAccess.externalOrigin() || browserAccess.pairingInfo(port,true).urls[0] || 'http://127.0.0.1:'+port,release:release ? {version:release.version,size:release.size} : null,devices:connectorAccess.list().map(item=>({...item,online:Boolean(devices.get(item.id)?.online),version:devices.get(item.id)?.connectorVersion}))});
+    const external=browserAccess.externalOrigin();
+    const urls=connectorHubUrls();
+    const primaryUrl=external || browserAccess.pairingInfo(port,true).urls[0] || urls[0] || 'http://127.0.0.1:'+port;
+    return sendJson(res,200,{local:isLocalBrowser(req),mode:process.env.CODEX_RELAY_CONNECTION_MODE || 'local',url:primaryUrl,urls:urls.length?urls:[primaryUrl],release:release ? {version:release.version,size:release.size} : null,devices:connectorAccess.list().map(item=>({...item,name:Object.hasOwn(preferences.deviceNames || {},item.id)?preferences.deviceNames[item.id]:item.name,online:Boolean(devices.get(item.id)?.online),version:devices.get(item.id)?.connectorVersion}))});
   }
   if(pathname==='/api/connectors/code' && req.method==='POST'){
     if(!isLocalBrowser(req))return sendError(res,403,'请在主电脑本机生成电脑连接码');
@@ -1335,16 +2482,18 @@ async function route(req, res) {
   }
   // Hub requests and direct requests reach the SAME device Relay and receipt store.
   const sessionTarget=pathname.match(/^\/api\/sessions\/([^/]+)/),deviceTarget=pathname.match(/^\/api\/devices\/([^/]+)/);
-  let forwardId=sessionTarget ? sessions.get(decodeURIComponent(sessionTarget[1]))?.deviceId : deviceTarget ? decodeURIComponent(deviceTarget[1]) : req.headers['x-codex-device'];
+  let forwardId=sessionTarget ? sessions.get(decodeURIComponent(sessionTarget[1]))?.deviceId : deviceTarget ? decodeURIComponent(deviceTarget[1]) : pathname==='/api/search' ? (url.searchParams.get('deviceId') || null) : req.headers['x-codex-device'];
   if(pathname==='/api/sessions' && req.method==='POST')forwardId=(await parseBody(req)).deviceId || localDeviceId;
   const forwardable=executionPath(req.url,req.method) && (!['/api/bootstrap','/api/events','/api/projects','/api/sessions'].includes(pathname) || pathname==='/api/sessions' && req.method==='POST');
   if(!executionNode && devices.get(forwardId)?.executionRelay && forwardable){
     if(!devices.get(forwardId).online)return sendError(res,409,'执行设备离线，输入已保留。');
     const body=['POST','PATCH'].includes(req.method) ? JSON.stringify(await parseBody(req)) : undefined;
-    try{const result=await gateway.call(forwardId,'http',{request:{path:req.url,method:req.method,body,headers:{range:req.headers.range,'if-range':req.headers['if-range']}}});const bytes=Buffer.from(result.body,'base64'),responseHeaders={};for(const name of ['accept-ranges','content-range','etag','content-disposition','content-security-policy','referrer-policy','x-content-type-options'])if(typeof result.headers?.[name]==='string')responseHeaders[name]=result.headers[name];res.writeHead(result.status,{'content-type':result.type || 'application/json',...responseHeaders,'content-length':bytes.length,'cache-control':'no-store'});return res.end(bytes);}
+    const privacyNoStore=browserAccess.isPrivacyDevice(req);
+    const forwardHeaders={range:req.headers.range,'if-range':req.headers['if-range'],...(!privacyNoStore && req.headers['if-none-match'] ? {'if-none-match':req.headers['if-none-match']} : {}),...(req.headers['x-codex-history-detail'] ? {'x-codex-history-detail':req.headers['x-codex-history-detail']} : {})};
+    try{const result=await gateway.call(forwardId,'http',{request:{path:req.url,method:req.method,body,headers:forwardHeaders}});const bytes=Buffer.from(result.body || '','base64'),responseHeaders={};for(const name of ['accept-ranges','content-range','etag','cache-control','content-disposition','content-security-policy','referrer-policy','x-content-type-options'])if(typeof result.headers?.[name]==='string')responseHeaders[name]=result.headers[name];if(privacyNoStore)delete responseHeaders.etag;const outHeaders={'content-type':result.type || 'application/json',...responseHeaders,'cache-control':privacyNoStore ? 'no-store' : (responseHeaders['cache-control'] || 'no-store')};if(result.status!==304)outHeaders['content-length']=bytes.length;res.writeHead(result.status,outHeaders);return res.end(result.status===304 ? undefined : bytes);}
     catch(error){return sendError(res,503,error.message);}
   }
-  if (pathname === '/api/runtime' && req.method === 'GET') return sendJson(res,200,{maintenanceRevision:1,pushNotificationsRevision:1,sessionPinsRevision:1,performanceSettingsRevision:1,composerContextRevision:1,nativeControlsRevision:3,connectorRevision:2,connectorUpdateRevision:1,chatgptRevision:2,remoteBrowserRevision:3,chatgptAvailable:chatgptRelay.available,chatgptAppToolsAvailable:chatgptRelay.bridge?.appToolsAvailable === true,connectorReleaseId:process.env.CODEX_RELAY_RELEASE_ID || null,directConnectionRevision:1,threadSyncRevision:1,historySyncRevision:3,mediaRevision:1,desktopReadSyncRevision:0,readStateRevision:3,readStateMode:'remote',attentionRevision:1,deviceSettingsRevision:1,htmlPreviewRevision:1,documentPreviewRevision:1,threadOwnershipRevision:1,historicalUsageRevision:2});
+  if (pathname === '/api/runtime' && req.method === 'GET') return sendJson(res,200,{maintenanceRevision:1,pushNotificationsRevision:1,sessionPinsRevision:1,performanceSettingsRevision:1,composerContextRevision:1,nativeControlsRevision:3,connectorRevision:2,connectorUpdateRevision:1,chatgptRevision:2,t3Revision:1,remoteBrowserRevision:3,chatgptAvailable:chatgptRelay.available,chatgptAppToolsAvailable:chatgptRelay.bridge?.appToolsAvailable === true,connectorReleaseId:process.env.CODEX_RELAY_RELEASE_ID || null,directConnectionRevision:1,threadSyncRevision:1,historySyncRevision:3,mediaRevision:1,desktopReadSyncRevision:0,readStateRevision:3,readStateMode:'remote',attentionRevision:1,deviceSettingsRevision:1,htmlPreviewRevision:1,documentPreviewRevision:1,threadOwnershipRevision:1,historicalUsageRevision:2});
   if (pathname === '/api/health' && req.method === 'GET') return sendJson(res,200,healthReport());
   if (pathname === '/api/health/check' && req.method === 'POST') {
     serviceHealth.check();
@@ -1372,7 +2521,7 @@ async function route(req, res) {
     }
     if (parts[3] === 'events' && req.method === 'POST') {
       try { handleRunnerMessage(deviceId, await parseBody(req)); return sendJson(res, 202, { ok: true }); }
-      catch (error) { return sendError(res, 400, error.message); }
+      catch (error) { console.error('[runner-events]', deviceId, error.message); return sendError(res, 400, error.message); }
     }
     if (parts[3] === 'heartbeat' && req.method === 'POST') {
       const device = devices.get(deviceId);
@@ -1385,7 +2534,9 @@ async function route(req, res) {
   if (pathname === '/api/events' && req.method === 'GET') {
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' });
     res.write(': connected\n\n');
-    writeSse(res, 'snapshot', { devices: [...devices.values()].map(serializeDevice), sessions: visibleSessions(), projects: projectCatalog(), usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()] });
+    if (url.searchParams.get('skipInitialSnapshot') !== '1') {
+      writeSse(res, 'snapshot', { devices: [...devices.values()].map(serializeDevice), sessions: visibleSessions(), projects: projectCatalog(), usages:[...accountUsages.values()],historicalUsages:[...historicalUsages.values()].map(compactBootstrapHistoricalUsage),limitRecoverySettings:limitRecovery.settings() });
+    }
     subscribers.set(res,req);
     const close = () => subscribers.delete(res);
     req.on('close', close); res.on('close', close);
@@ -1399,6 +2550,67 @@ async function route(req, res) {
   }
   if (pathname === '/api/devices' && req.method === 'GET') return sendJson(res, 200, { devices: [...devices.values()].map(serializeDevice) });
   if (pathname === '/api/sessions' && req.method === 'GET') return sendJson(res, 200, { sessions: visibleSessions() });
+  if (pathname === '/api/search' && req.method === 'GET') {
+    const q = String(url.searchParams.get('q') || '').trim();
+    const filterDeviceId = String(url.searchParams.get('deviceId') || '').trim();
+    const filterProjectId = String(url.searchParams.get('projectId') || '').trim();
+    const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit')) || 24));
+    const localCandidates = [...sessions.values()].filter(s => {
+      if (!s || s.hidden || s.archived) return false;
+      if (sessionParentId(preferences, s.id)) return false;
+      if (filterDeviceId) return s.deviceId === filterDeviceId;
+      if (filterProjectId && s.projectId !== filterProjectId) return false;
+      return s.deviceId === localDeviceId || !devices.get(s.deviceId)?.executionRelay;
+    }).filter(s => !filterProjectId || s.projectId === filterProjectId);
+    const localPromise = threadSearcher.search({ query: q, sessions: localCandidates, limit });
+    const remoteTargets = (!executionNode && !filterDeviceId && q.length >= 2)
+      ? [...devices.values()].filter(d => d && d.id !== localDeviceId && d.runtime !== 'revoked' && d.online && d.executionRelay)
+      : [];
+    if (!remoteTargets.length) {
+      return sendJson(res, 200, await localPromise);
+    }
+    const remoteQs = new URLSearchParams({
+      q,
+      ...(filterProjectId ? { projectId: filterProjectId } : {}),
+      limit: String(limit)
+    }).toString();
+    const remotePromises = remoteTargets.map(remote =>
+      Promise.race([
+        gateway.call(remote.id, 'http', { request: { path: '/api/search?' + remoteQs, method: 'GET' } }),
+        new Promise(resolve => { const t = setTimeout(() => resolve(null), 2500); t.unref?.(); })
+      ]).then(reply => ({ remote, reply })).catch(() => ({ remote, reply: null }))
+    );
+    const [localResult, ...remoteReplies] = await Promise.all([localPromise, ...remotePromises]);
+    const seen = new Set();
+    const mergedAll = [];
+    for (const hit of (Array.isArray(localResult?.bodyMatches) ? localResult.bodyMatches : [])) {
+      if (!hit?.sessionId || seen.has(hit.sessionId)) continue;
+      seen.add(hit.sessionId);
+      const s = sessions.get(hit.sessionId);
+      mergedAll.push({ ...hit, deviceId: hit.deviceId || s?.deviceId || localDeviceId });
+    }
+    let remoteScanned = 0;
+    for (const { remote, reply } of remoteReplies) {
+      if (!reply || reply.status !== 200 || !reply.body) continue;
+      let parsed;
+      try { parsed = JSON.parse(Buffer.from(reply.body, 'base64').toString('utf8')); } catch { continue; }
+      remoteScanned += Number(parsed?.scannedCount) || 0;
+      for (const hit of (Array.isArray(parsed?.bodyMatches) ? parsed.bodyMatches : [])) {
+        if (!hit?.sessionId || seen.has(hit.sessionId)) continue;
+        const s = sessions.get(hit.sessionId);
+        if (!s || s.deviceId !== remote.id || s.hidden || s.archived || sessionParentId(preferences, s.id)) continue;
+        seen.add(hit.sessionId);
+        mergedAll.push({ ...hit, deviceId: remote.id });
+      }
+    }
+    mergedAll.sort((a, b) => Number(b.at || sessions.get(b.sessionId)?.updatedAt || 0) - Number(a.at || sessions.get(a.sessionId)?.updatedAt || 0));
+    return sendJson(res, 200, {
+      ...localResult,
+      bodyMatches: mergedAll.slice(0, limit),
+      scannedCount: (Number(localResult?.scannedCount) || 0) + remoteScanned,
+      truncated: Boolean(localResult?.truncated || mergedAll.length > limit)
+    });
+  }
   const pinRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/pin$/);
   if(pinRoute&&req.method==='PATCH'){
     const session=sessions.get(decodeURIComponent(pinRoute[1]));
@@ -1409,7 +2621,196 @@ async function route(req, res) {
       return sendJson(res,200,{session:serializeSession(session,false)});
     }catch(error){return sendError(res,400,error.message);}
   }
-  if (pathname === '/api/projects' && req.method === 'GET') return sendJson(res, 200, { projects: projectCatalog() });
+  if (pathname === '/api/limit-recovery/settings' && req.method === 'PATCH') {
+    try {
+      const body = await parseBody(req);
+      const settings = limitRecovery.setGlobalAutoResume(Boolean(body?.autoResume));
+      broadcast('limit_recovery_settings', settings);
+      return sendJson(res, 200, { ok: true, ...settings });
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+  const sessionLimitRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/limit-recovery$/);
+  if (sessionLimitRoute && req.method === 'POST') {
+    const session = sessions.get(decodeURIComponent(sessionLimitRoute[1]));
+    if (!session || session.hidden || session.archived) return sendError(res, 404, '对话不可访问。');
+    try {
+      const body = await parseBody(req);
+      const entry = limitRecovery.setSessionAutoResume(session, {
+        enabled: Boolean(body?.enabled),
+        resetAt: body?.resetAt ?? null,
+        windowMinutes: body?.windowMinutes ?? null,
+        prompt: body?.prompt ?? null,
+        usage: accountUsages.get(session.deviceId) || null
+      });
+      publishSession(session);
+      return sendJson(res, 200, { ok: true, limitRecovery: entry, session: serializeSession(session, false) });
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+  const settleRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/settle$/);
+  if(settleRoute&&req.method==='PATCH'){
+    const session=sessions.get(decodeURIComponent(settleRoute[1]));
+    if(!session||session.hidden||session.archived)return sendError(res,404,'对话不可访问。');
+    try{
+      const settled=Boolean((await parseBody(req)).settled);
+      setSessionSettled(preferences,session.id,settled);
+      if(settled){
+        setSessionSnooze(preferences,session.id,null);
+        session.snoozeWokeAt=null;
+        session.snoozeWakeReason=null;
+      }
+      savePreferences();
+      if(settled && sessionReadState.status(session.id).unread){
+        const fallback=completionToken(session)||JSON.stringify(['reply',session.id,session.updatedAt||Date.now()]);
+        sessionReadState.markReadForce(session.id,fallback);
+      }
+      const serialized=serializeSession(session,false);
+      broadcast('session',serialized);
+      return sendJson(res,200,{session:serialized});
+    }catch(error){return sendError(res,400,error.message);}
+  }
+  const snoozeRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/snooze$/);
+  if(snoozeRoute&&req.method==='PATCH'){
+    const session=sessions.get(decodeURIComponent(snoozeRoute[1]));
+    if(!session||session.hidden||session.archived)return sendError(res,404,'对话不可访问。');
+    try{
+      const body=await parseBody(req);
+      if(body?.clear===true||body?.mode===null||body?.mode===false){
+        setSessionSnooze(preferences,session.id,null);
+        session.snoozeWokeAt=null;
+        session.snoozeWakeReason=null;
+        savePreferences();
+        publishSession(session);
+        return sendJson(res,200,{session:serializeSession(session,false)});
+      }
+      const target=resolveSnoozeTarget({
+        mode:body?.mode,
+        until:body?.until??null,
+        windowMinutes:body?.windowMinutes??null,
+        usage:accountUsages.get(session.deviceId)||null
+      });
+      if(body?.mode==='quota_reset'&&target.until==null){
+        queueCommand(session.deviceId,{type:'readUsage'});
+      }
+      setSessionSnooze(preferences,session.id,target);
+      session.snoozeWokeAt=null;
+      session.snoozeWakeReason=null;
+      savePreferences();
+      publishSession(session);
+      return sendJson(res,200,{session:serializeSession(session,false)});
+    }catch(error){return sendError(res,400,error.message);}
+  }
+  if(pathname==='/api/preferences/prompt-suggestions'&&req.method==='PATCH'){
+    try{
+      const body=await parseBody(req);
+      const enabled=Boolean(body?.enabled);
+      preferences.promptSuggestionsEnabled=enabled;
+      savePreferences();
+      broadcast('preferences',{promptSuggestionsEnabled:enabled});
+      return sendJson(res,200,{promptSuggestionsEnabled:enabled});
+    }catch(error){return sendError(res,400,error.message);}
+  }
+  const promptSuggestionRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/prompt-suggestion$/);
+  if(promptSuggestionRoute&&req.method==='GET'){
+    const session=sessions.get(decodeURIComponent(promptSuggestionRoute[1]));
+    if(!session||session.hidden||session.archived)return sendError(res,404,'对话不可访问。');
+    if(!promptSuggestionsEnabled()&&url.searchParams.get('force')!=='1'){
+      return sendJson(res,200,{sessionId:session.id,threadId:session.threadId||null,turnId:null,text:null,skipped:'disabled'});
+    }
+    if(isSessionBusyForSuggestion(session)){
+      return sendJson(res,200,{sessionId:session.id,threadId:session.threadId||null,turnId:null,text:null,skipped:'busy'});
+    }
+    const result=await requestPromptSuggestion(session,url.searchParams.get('turnId')||null);
+    return sendJson(res,200,{
+      sessionId:session.id,
+      threadId:session.threadId||null,
+      turnId:result.turnId||null,
+      text:result.text||null,
+      cached:Boolean(result.cached),
+      skipped:result.skipped||null
+    });
+  }
+  const relationsRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/relations$/);
+  if(relationsRoute&&req.method==='GET'){
+    const session=sessions.get(decodeURIComponent(relationsRoute[1]));
+    if(!session||session.hidden||session.archived)return sendError(res,404,'对话不可访问。');
+    try{
+      const rel=await readCodexThreadRelations(session.threadId||'',{cwd:session.cwd||'',includeGit:url.searchParams.get('git')!=='0'});
+      const localChildren=sideChatChildren(preferences,session.id)
+        .map(id=>sessions.get(id))
+        .filter(child=>child&&!child.hidden&&!child.archived)
+        .map(child=>({id:child.id,sessionId:child.id,title:child.title||'侧聊',status:child.status||'done',updatedAt:child.updatedAt||child.createdAt||0}));
+      const seen=new Set(localChildren.map(c=>c.id));
+      const mergedSideChats=[...localChildren,...(rel.sideChats||[]).filter(c=>!seen.has(c.id))].sort((a,b)=>(Number(b.updatedAt)||0)-(Number(a.updatedAt)||0));
+      return sendJson(res,200,{...rel,parentSessionId:sessionParentId(preferences,session.id),sideChats:mergedSideChats});
+    }
+    catch(error){return sendError(res,500,error.message);}
+  }
+  const sidechatRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/sidechat$/);
+  if(sidechatRoute&&req.method==='POST'){
+    const parent=sessions.get(decodeURIComponent(sidechatRoute[1]));
+    if(!parent||parent.hidden||parent.archived)return sendError(res,404,'对话不可访问。');
+    const device=devices.get(parent.deviceId);
+    if(!device)return sendError(res,404,'执行设备不存在。');
+    if(ownershipReleases.has(parent.deviceId))return sendError(res,409,'正在交接空闲执行器，请稍后创建。');
+    try{
+      const body=await parseBody(req);
+      const id=crypto.randomUUID();
+      const executionMode=parent.executionMode||creationMode({},device);
+      const options=sessionOptions({model:body.model||parent.model,effort:body.effort||parent.effort,permission:body.permission||parent.permission},null,parent.deviceId);
+      const cwd=parent.cwd||device.cwd||defaultCwd;
+      const project=projectFor(parent.deviceId,cwd,parent.desktopProject);
+      const title=String(body.title||'').trim().slice(0,80)||`侧聊 · ${String(parent.title||'对话').slice(0,32)}`;
+      const session={id,title,autoTitle:!String(body.title||'').trim(),deviceId:parent.deviceId,executionMode,threadId:null,cwd,desktopProject:parent.desktopProject||null,projectId:project.id,projectName:project.name,projectCwd:project.cwd,...options,status:'starting',createdAt:Date.now(),updatedAt:Date.now(),events:[],initialPrompt:'',initialAttachments:[]};
+      sessions.set(id,session);
+      setSessionSideChatParent(preferences,id,parent.id);
+      savePreferences();
+      record(session,{type:'session_created',sessionId:id,at:Date.now()});
+      queueCommand(parent.deviceId,{type:'startThread',sessionId:id,cwd:session.cwd,executionMode,...options});
+      publishSession(session);
+      return sendJson(res,201,{session:serializeSession(session)});
+    }catch(error){return sendError(res,400,error.message);}
+  }
+  if(sidechatRoute&&req.method==='DELETE'){
+    const id=decodeURIComponent(sidechatRoute[1]);
+    const removed=removeSessionSideChatParent(preferences,id);
+    const session=sessions.get(id);
+    if(!session&&!removed)return sendError(res,404,'侧聊不存在。');
+    if(removed)savePreferences();
+    if(session){
+      session.hidden=true;
+      broadcast('session_removed',{sessionId:id});
+    }
+    return sendJson(res,200,{ok:true,id});
+  }
+  const gitDiffRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/git-diff$/);
+  if(gitDiffRoute&&req.method==='GET'){
+    const session=sessions.get(decodeURIComponent(gitDiffRoute[1]));
+    if(!session||session.hidden||session.archived)return sendError(res,404,'对话不可访问。');
+    const filePath=url.searchParams.get('path')||null;
+    try{
+      let cwd=session.cwd||'';
+      if(!cwd&&session.threadId){
+        const rel=await readCodexThreadRelations(session.threadId,{includeGit:false});
+        cwd=rel.cwd||'';
+      }
+      return sendJson(res,200,await readGitDiff(cwd,{filePath}));
+    }catch(error){
+      const status=/无效|超出/.test(error.message)?400:500;
+      return sendError(res,status,error.message);
+    }
+  }
+  const subagentRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)$/);
+  if(subagentRoute&&req.method==='GET'){
+    const session=sessions.get(decodeURIComponent(subagentRoute[1]));
+    if(!session||session.hidden||session.archived)return sendError(res,404,'对话不可访问。');
+    const subagentId=decodeURIComponent(subagentRoute[2]);
+    try{
+      const data=await readCodexSubagentTranscript(subagentId,{parentThreadId:session.threadId||null});
+      if(!data)return sendError(res,404,'找不到该子代理记录。');
+      return sendJson(res,200,data);
+    }catch(error){return sendError(res,500,error.message);}
+  }
+  if (pathname === '/api/projects' && req.method === 'GET') return sendJson(res, 200, { projects: projectCatalog(),projectOrder:projectOrderFor(url.searchParams.get('device') || localDeviceId) ?? null });
   const usageDevice = pathname.match(/^\/api\/devices\/([^/]+)\/usage$/);
   const historyUsageDevice=pathname.match(/^\/api\/devices\/([^/]+)\/history-usage$/);
   if(historyUsageDevice && ['GET','POST'].includes(req.method)) {
@@ -1425,6 +2826,16 @@ async function route(req, res) {
       }catch{return sendError(res,400,'请选择有效的统计时间范围。');}
       if(!target.online)return sendError(res,503,'执行设备离线，暂时无法筛选历史用量。');
       if(historicalUsages.get(id)?.models) {
+        const version=historicalUsages.get(id)?.updatedAt || 0;
+        const tzRaw=url.searchParams.get('tzOffset');
+        const tzOffset=tzRaw!=null && /^-?\d+$/.test(tzRaw) && Math.abs(Number(tzRaw))<=840 ? Number(tzRaw) : new Date().getTimezoneOffset();
+        const cacheKey=`${id}:${range.from}:${range.to}:${tzOffset}:${version}`;
+        if(historicalRangeCache.has(cacheKey)){
+          const cached=historicalRangeCache.get(cacheKey);
+          historicalRangeCache.delete(cacheKey);
+          historicalRangeCache.set(cacheKey,cached);
+          return sendJson(res,200,{usage:cached,online:true});
+        }
         if(historyRangeRequests.size>=32)return sendError(res,429,'历史统计繁忙，请稍后重试。');
         const result=await new Promise(resolve=>{
           const requestId=crypto.randomUUID();
@@ -1432,14 +2843,25 @@ async function route(req, res) {
           const cancel=()=>finish({error:'历史统计请求已取消。'});
           const timer=setTimeout(()=>finish({error:'历史统计超时，请稍后重试。'}),12000);
           historyRangeRequests.set(requestId,{deviceId:id,finish});res.once('close',cancel);
-          queueCommand(id,{type:'queryHistoricalUsage',requestId,range});
+          queueCommand(id,{type:'queryHistoricalUsage',requestId,range,tzOffset});
         });
         if(result.error)return sendError(res,503,result.error);
-        return sendJson(res,200,{usage:{...result.usage,deviceId:id},online:true});
+        const usage={...result.usage,deviceId:id};
+        if(usage.status==='ready'){
+          historicalRangeCache.delete(cacheKey);
+          historicalRangeCache.set(cacheKey,usage);
+          while(historicalRangeCache.size>64)historicalRangeCache.delete(historicalRangeCache.keys().next().value);
+        }
+        return sendJson(res,200,{usage,online:true});
       }
     }
-    if(req.method==='POST' && target.online && Date.now()-(historyUsageRequestedAt.get(id) || 0)>10000) {
-      historyUsageRequestedAt.set(id,Date.now());historicalUsages.set(id,{...historicalUsages.get(id),deviceId:id,status:'indexing'});queueCommand(id,{type:'readHistoricalUsage'});
+    const force=url.searchParams.get('force')==='1';
+    const current=historicalUsages.get(id);
+    if(req.method==='POST' && !filtered && !force && current?.status==='ready' && current.models && current.updatedAt && (Date.now()-current.updatedAt)<60_000){
+      return sendJson(res,200,{usage:current,online:target.online});
+    }
+    if(req.method==='POST' && target.online && Date.now()-(historyUsageRequestedAt.get(id) || 0)>(force?2000:10000)) {
+      historyUsageRequestedAt.set(id,Date.now());historicalUsages.set(id,{...current,deviceId:id,status:'indexing'});queueCommand(id,{type:'readHistoricalUsage'});
     }
     if(filtered)return sendJson(res,200,{usage:{range,status:historicalUsages.get(id)?.status || 'indexing',error:historicalUsages.get(id)?.error},online:true});
     return sendJson(res,200,{usage:historicalUsages.get(id) || null,online:target.online});
@@ -1455,23 +2877,20 @@ async function route(req, res) {
   }
   if (pathname === '/api/projects' && req.method === 'PATCH') {
     const body = await parseBody(req);
+    if(Object.hasOwn(body,'projectOrder') || Object.hasOwn(body,'visibilityChanges'))return saveProjectSettings(res,body);
     if (!Array.isArray(body.hiddenProjects) || body.hiddenProjects.some(id => typeof id !== 'string')) return sendError(res, 400, '无效的项目选择');
     if(!executionNode)for(const device of devices.values())if(device.executionRelay){
       if(!device.online)return sendError(res,409,'请先恢复 '+device.name+' 的连接再保存项目选择');
       const result=await gateway.call(device.id,'http',{request:{path:'/api/projects',method:'PATCH',body:JSON.stringify({hiddenProjects:body.hiddenProjects.filter(id=>remoteProjects.get(device.id)?.some(project=>project.id===id))})}});
       if(result.status!==200)return sendError(res,503,'执行设备项目设置未保存');
     }
-    preferences.hiddenProjects = [...new Set(body.hiddenProjects)];
-    savePreferences();
-    for (const session of sessions.values()) {
-      const hidden = preferences.hiddenProjects.includes(session.projectId);
-      if (hidden && !session.hidden && session.source === 'imported') {
-        session.events = []; session.turns = []; session.historyLoaded = false; session.historyRequested = false; session.historyVersion = null;
-      }
-      session.hidden = hidden || Boolean(session.archived);
+    const hiddenProjects=new Set(body.hiddenProjects);
+    for(const project of projectCatalog())if(hiddenProjects.has(project.id)){
+      for(const alias of projectAliases(project.deviceId,project.desktopProject))hiddenProjects.add(alias);
     }
-    for (const deviceId of devices.keys()) { updateProjectSubscriptions(deviceId); queueCommand(deviceId, { type: 'listThreads' }); }
-    broadcast('snapshot', { devices: [...devices.values()].map(serializeDevice), sessions: visibleSessions(), projects: projectCatalog() });
+    preferences.hiddenProjects=[...hiddenProjects];
+    savePreferences();
+    refreshProjectVisibility(devices.keys());
     return sendJson(res, 200, { projects: projectCatalog(), sessions: visibleSessions() });
   }
   const computerNameRoute=pathname.match(/^\/api\/devices\/([^/]+)\/name$/);
@@ -1593,7 +3012,7 @@ async function route(req, res) {
     try {
       const image = JSON.parse(fs.readFileSync(path.join(dataDir, 'uploads', uploadRoute[1] + '.json'), 'utf8'));
       const { bytes, mime } = decodeImage(image.dataUrl);
-      return serveImageBytes(req,res,url,{bytes,mime,name:image.name || '附图'});
+      return serveImageBytes(req,res,url,{bytes,mime,name:image.name || '附图'},{previewReader:localMediaReader,noStore:browserAccess.isPrivacyDevice(req)});
     } catch { return sendError(res, 404, '图片不存在'); }
   }
   const htmlRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/preview\/([A-Za-z0-9_-]{1,8192})\/(.+)$/);
@@ -1612,8 +3031,41 @@ async function route(req, res) {
       mediaRequests.set(requestId,{deviceId:session.deviceId,timer,resolve:result=>{res.off('close',cancel);result.error ? reject(new Error(result.error)) : resolve(result);}});
       queueCommand(session.deviceId,{type:'readHtmlPreview',requestId,ref,approvedRef:ref,threadId:session.threadId,cwd:session.cwd,resource,...options});
     });
+    const visualize=url.searchParams.get('visualize')==='1' && /\.html?$/i.test(resource);
+    if(visualize){
+      try{
+        const info=await read({action:'info'});
+        if(info.mime!=='text/html' || !Number.isSafeInteger(info.size) || info.size<1 || info.size>4*1024*1024 || !/^[a-f0-9]{64}$/.test(info.version))return sendError(res,400,'可视化预览仅支持 4 MB 以内的 HTML 文件。');
+        const chunks=[];let position=0;
+        while(position<info.size){
+          const length=Math.min(MEDIA_CHUNK_BYTES,info.size-position);
+          const result=await read({action:'read',offset:position,length,version:info.version});
+          const chunk=Buffer.from(result.body || '','base64');
+          if(chunk.length!==length || result.version!==info.version || result.offset!==position)throw new Error('预览文件已更新，请重新打开。');
+          chunks.push(chunk);position+=chunk.length;
+        }
+        const rawHtml=Buffer.concat(chunks,info.size).toString('utf8');
+        const embed=url.searchParams.get('embed')==='1';
+        const theme=url.searchParams.get('theme')==='light' ? 'light' : 'dark';
+        const vizId=url.searchParams.get('vizId') || '';
+        const title=url.searchParams.get('title') || path.basename(resource,path.extname(resource));
+        const body=Buffer.from(renderVisualizeDocument(rawHtml,{title,embed,theme,vizId}),'utf8');
+        const noStore=browserAccess.isPrivacyDevice(req);
+        const etag='"'+crypto.createHash('sha256').update(`${info.version}:${VISUALIZE_HOST_VERSION}:${embed}:${theme}:${vizId}:${title}`).digest('hex')+'"';
+        const cacheControl=noStore ? 'no-store' : 'private, max-age=0, must-revalidate';
+        if(!noStore && etagMatchesReq(req,etag)){
+          res.writeHead(304,{etag,'cache-control':cacheControl,'x-content-type-options':'nosniff',...visualizePreviewHeaders});
+          return res.end();
+        }
+        res.writeHead(200,{'content-type':'text/html; charset=utf-8','content-length':body.length,...(noStore ? {} : {etag}),'cache-control':cacheControl,'x-content-type-options':'nosniff',...visualizePreviewHeaders});
+        return res.end(req.method==='HEAD' ? undefined : body);
+      }catch(error){
+        if(res.destroyed)return;
+        return sendError(res,404,error.message || '可视化预览读取失败。');
+      }
+    }
     const interactive=url.searchParams.get('interactive')==='1' && /\.html?$/i.test(resource);
-    return serveMedia(req,res,url,read,{allowedMimes:previewMimes,extraHeaders:interactive ? interactivePreviewHeaders : previewHeaders});
+    return serveMedia(req,res,url,read,{allowedMimes:previewMimes,extraHeaders:interactive ? interactivePreviewHeaders : previewHeaders,noStore:browserAccess.isPrivacyDevice(req)});
   }
   const mediaRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/media$/);
   if (mediaRoute && ['GET','HEAD'].includes(req.method)) {
@@ -1632,7 +3084,15 @@ async function route(req, res) {
       mediaRequests.set(requestId,{deviceId:session.deviceId,timer,resolve:result=>{res.off('close',cancel);result.error ? reject(new Error(result.error)) : resolve(result);}});
       queueCommand(session.deviceId,{type:'readMedia',mediaRevision:1,requestId,threadId:session.threadId,ref,approvedRef:ref,cwd:session.cwd,...options});
     });
-    return serveMedia(req,res,url,read);
+    const noStore=browserAccess.isPrivacyDevice(req);
+    if (session.deviceId === localDeviceId && process.env.CODEX_RELAY_NO_EMBEDDED !== '1') {
+      let localSource = null;
+      try { const candidate = authorizedMediaSource(ref, null, ref); if (candidate?.path) localSource = candidate; } catch {}
+      if (localSource) {
+        return serveMedia(req, res, url, read, { localReader: localMediaReader, localSource, localCwd: session.cwd, ref, noStore });
+      }
+    }
+    return serveMedia(req,res,url,read,{noStore});
   }
 
   const sessionRead = pathname.match(/^\/api\/sessions\/([^/]+)\/read$/);
@@ -1644,8 +3104,68 @@ async function route(req, res) {
     if(!sessionReadState.matches(session.id,completionToken))return sendError(res,409,'对话已有新的完成回复，请加载后再标为已读。');
     const result = sessionReadState.markRead(session.id, completionToken);
     if (!result.matched) return sendError(res, 409, '对话已有新的完成回复，请加载后再标为已读。');
-    if (result.changed) publishSession(session);
+    let wokeCleared = false;
+    if (session.snoozeWokeAt || session.snoozeWakeReason) {
+      session.snoozeWokeAt = null;
+      session.snoozeWakeReason = null;
+      wokeCleared = true;
+    }
+    if (result.changed || wokeCleared) publishSession(session);
     return sendJson(res, 200, { session:serializeSession(session, false) });
+  }
+
+  const sessionUnread = pathname.match(/^\/api\/sessions\/([^/]+)\/unread$/);
+  if (sessionUnread && req.method === 'POST') {
+    const session = sessions.get(decodeURIComponent(sessionUnread[1]));
+    if (!session || session.hidden) return sendError(res, 404, '对话不存在');
+    try {
+      const { unread } = await parseBody(req);
+      const fallback = completionToken(session) || JSON.stringify(['reply', session.id, session.updatedAt || Date.now()]);
+      if (unread) sessionReadState.markUnread(session.id, fallback);
+      else sessionReadState.markReadForce(session.id, fallback);
+      publishSession(session);
+      return sendJson(res, 200, { ok: true, session: serializeSession(session, false) });
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+
+  const sessionTurnEventsRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/turns\/([^/]+)\/events$/);
+  if (sessionTurnEventsRoute && req.method === 'GET') {
+    const session = sessions.get(decodeURIComponent(sessionTurnEventsRoute[1]));
+    if (!session || session.hidden) return sendError(res, 404, 'session not found');
+    const turnId = decodeURIComponent(sessionTurnEventsRoute[2]);
+    const turnEvents = (session.events || []).filter(ev => (
+      ev?.turnId === turnId
+      || ev?.message?.params?.turnId === turnId
+      || ev?.message?.params?.turn?.id === turnId
+    ));
+    return sendJson(res, 200, {
+      ok: true,
+      turnId,
+      events: summarizeHistoryEvents(turnEvents, 512)
+    });
+  }
+
+  const sessionItemRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/items\/([^/]+)$/);
+  if (sessionItemRoute && req.method === 'GET') {
+    const session = sessions.get(decodeURIComponent(sessionItemRoute[1]));
+    if (!session || session.hidden) return sendError(res, 404, 'session not found');
+    const itemId = decodeURIComponent(sessionItemRoute[2]);
+    let found = session.liveItems?.get(itemId)?.message?.params?.item || null;
+    if (!found && Array.isArray(session.events)) {
+      for (let i = session.events.length - 1; i >= 0; i--) {
+        const candidate = session.events[i]?.message?.params?.item;
+        if (candidate?.id === itemId) { found = candidate; break; }
+      }
+    }
+    if (!found) return sendError(res, 404, 'item not found');
+    return sendJson(res, 200, {
+      ok: true,
+      itemId,
+      command: found.command ?? null,
+      aggregatedOutput: found.aggregatedOutput ?? null,
+      output: found.output ?? null,
+      exitCode: found.exitCode ?? null
+    });
   }
 
   const sessionHistory = pathname.match(/^\/api\/sessions\/([^/]+)\/history$/);
@@ -1656,7 +3176,7 @@ async function route(req, res) {
     const maxTurns = url.searchParams.get('maxTurns');
     if (session.source === 'imported' && maxTurns && maxTurns !== 'all' && turns.length) {
       const limit = Number(maxTurns);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 500) return sendError(res, 400, '无效的回合数量');
+      if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) return sendError(res, 400, '无效的回合数量');
       turns = turns.slice(-limit);
       const ids = new Set(turns.map(turn => turn.id));
       // Unassigned legacy/system events remain available instead of being lost.
@@ -1665,12 +3185,23 @@ async function route(req, res) {
         return !turnId || ids.has(turnId);
       });
     }
-    const result = { sessionId: session.id, historyLoaded: Boolean(session.historyLoaded), historyVersion: session.historyVersion || null, messageCount: session.messageCount ?? null, turns, turnCount: session.turnCount || null, events };
+    const summaryMode = url.searchParams.get('detail') === 'summary' || req.headers['x-codex-history-detail'] === 'summary';
+    if (summaryMode) events = summarizeHistoryEvents(events, { turns, maxOutputChars: 512, collapseCompletedTurns: true });
+    const result = { sessionId: session.id, historyLoaded: Boolean(session.historyLoaded), historyVersion: session.historyVersion || null, messageCount: session.messageCount ?? null, turns, turnCount: session.turnCount || null, editableMessages: editableMessages(session), events };
     if (url.searchParams.get('sync') === '1') {
       const cursor = url.searchParams.get('cursor');
       if (cursor && !/^[a-f0-9]{64}$/.test(cursor)) return sendError(res,400,'无效的历史游标');
       const window = session.source === 'imported' ? maxTurns || 'all' : 'all';
-      return sendJson(res,200,historySync.response(result,window,cursor));
+      const syncCacheKey = session.historyVersion ? `${session.id}:${session.historyVersion}:${session.liveEventSeq || 0}:${events.length}:${window}:${summaryMode ? 'summary' : 'full'}` : null;
+      const historyNoStore = browserAccess.isPrivacyDevice(req);
+      if (!cursor && syncCacheKey && historyResponseCache.has(syncCacheKey)) {
+        return sendCachedHistoryJson(req, res, syncCacheKey, null, { noStore: historyNoStore });
+      }
+      const responsePayload = historySync.response(result, window, cursor, syncCacheKey);
+      if (!cursor && syncCacheKey) {
+        return sendCachedHistoryJson(req, res, syncCacheKey, responsePayload, { noStore: historyNoStore });
+      }
+      return sendJson(res, 200, responsePayload);
     }
     return sendJson(res,200,result);
   }
@@ -1712,7 +3243,15 @@ async function route(req, res) {
       if (body.projectId && !selectedProject) return sendError(res, 400, '项目已不可用，请重新选择。');
       const cwd = selectedProject?.cwd || body.cwd || device.cwd || defaultCwd;
       const project = projectFor(deviceId, cwd,selectedProject?.desktopProject);
-      const session = { id, title: body.title || '新对话',autoTitle:!body.title, deviceId, executionMode, threadId: null, cwd, desktopProject:selectedProject?.desktopProject || null, projectId: project.id, projectName: project.name, projectCwd: project.cwd, ...options, status: 'starting', createdAt: Date.now(), updatedAt: Date.now(), events: [], initialPrompt: body.prompt || (attachments.length ? '请查看附图。' : ''), initialAttachments: attachments };
+      const initialPrompt = body.prompt || (attachments.length ? '请查看附图。' : '');
+      const initialContext = Array.isArray(body.context) ? body.context : [];
+      let title = body.title || '新对话';
+      if (!body.title && (body.prompt || attachments.length)) {
+        const raw = String(body.prompt || '').trim().replace(/\s+/g, ' ');
+        title = raw ? [...raw].slice(0, 42).join('') + ([...raw].length > 42 ? '…' : '') : '图片消息';
+      }
+      const now = Date.now();
+      const session = { id, title, autoTitle:!body.title, deviceId, executionMode, threadId: null, cwd, desktopProject:selectedProject?.desktopProject || null, projectId: project.id, projectName: project.name, projectCwd: project.cwd, ...options, status: 'starting', createdAt: now, updatedAt: now, activeTurnStartedAt: now, lastUserMessageAt: (initialPrompt || attachments.length) ? now : null, events: [], initialPrompt, initialAttachments: attachments, initialContext };
       sessions.set(id, session);
       const command={type:'startThread',sessionId:id,cwd:session.cwd,executionMode,...options,...(check ? {deliveryId:check.id} : {})};
       const response={session:serializeSession(session)};
@@ -1762,9 +3301,203 @@ async function route(req, res) {
       const command={type:'editMessage',sessionId:session.id,threadId:session.threadId,messageId:target?.id || id,editTurnId:target?.turnId,originalText:target?.text,text,expectedLastTurnId:recovery ? recovery.lastTurnId : body.expectedLastTurnId,...options,deliveryId:check.id,...(recovery ? {recoverySourceId:recovery.sourceDeliveryId} : {}),...(desktop ? {executionOwner:'desktop'} : {})};
       session.pendingEdit={deliveryId:check.id,messageId:id,at:Date.now(),previousStatus:session.status};
       session.pendingSend={at:session.pendingEdit.at,previousTurnId:body.expectedLastTurnId};session.status='starting';
+      session.activeTurnStartedAt=session.pendingEdit.at;session.lastUserMessageAt=session.pendingEdit.at;
       deliveries.add(check,session,{queued:true},command);queueCommand(session.deviceId,command);publishSession(session);
       return sendJson(res,202,{queued:true,delivery:deliveryResult(deliveries.get(check.id))});
     } catch(error){return sendError(res,400,error.message);}
+  }
+  const rewindMessage=pathname.match(/^\/api\/sessions\/([^/]+)\/messages\/([^/]+)\/rewind$/);
+  if(rewindMessage && req.method==='POST') {
+    const session=sessions.get(decodeURIComponent(rewindMessage[1]));
+    if(!session || session.hidden)return sendError(res,404,'对话不可用。');
+    try {
+      const body=await parseBody(req);
+      if(!sessionControls(session).edit)return sendError(res,409,sessionControls(session).editNeedsRestart ? '当前桌面代理尚未加载新版回退协议，请等任务结束后通过启动器重新打开 Codex。' : '请等待当前回合结束或先中断，再从这里编辑。');
+      const id=decodeURIComponent(rewindMessage[2]),target=(session.events || []).find(event=>event.type==='user_message' && messageKey(event)===id);
+      if(!target || messageToken(target)!==body.expectedToken || !editableMessages(session).some(value=>value.id===id && value.lastTurnId===body.expectedLastTurnId))return sendError(res,409,'对话内容已经改变，请同步后重新操作。');
+      const requestId=crypto.randomUUID();
+      const result=await new Promise((resolve,reject)=>{
+        const cancel=()=>{const pending=pendingRewindRequests.get(requestId);if(!pending)return;pendingRewindRequests.delete(requestId);clearTimeout(pending.timer);resolve({ok:false,error:'连接已断开。'});};
+        const timer=setTimeout(()=>{pendingRewindRequests.delete(requestId);res.off('close',cancel);reject(new Error('回退聊天超时，请刷新对话确认状态。'));},25000);
+        res.once('close',cancel);
+        pendingRewindRequests.set(requestId,{deviceId:session.deviceId,timer,resolve:val=>{res.off('close',cancel);resolve(val);}});
+        queueCommand(session.deviceId,{type:'rewindThread',requestId,sessionId:session.id,threadId:session.threadId,messageId:target.id || id,editTurnId:target.turnId,originalText:target.text,expectedLastTurnId:body.expectedLastTurnId,...(usesDesktop(session)?{executionOwner:'desktop'}:{})});
+      });
+      if(!result.ok)return sendError(res,409,result.error);
+      return sendJson(res,200,result);
+    } catch(error){return sendError(res,400,error.message);}
+  }
+  const forkRoute=pathname.match(/^\/api\/sessions\/([^/]+)\/fork$/);
+  if(forkRoute && req.method==='POST') {
+    const session=sessions.get(decodeURIComponent(forkRoute[1]));
+    if(!session || session.hidden)return sendError(res,404,'对话不可用。');
+    try {
+      if(!session.threadId)return sendError(res,409,'对话尚未就绪，暂不能分叉。');
+      if(!devices.get(session.deviceId)?.online)return sendError(res,409,'执行设备离线，暂不能分叉。');
+      if(['running','starting','waiting_approval','waiting_input','interrupting'].includes(session.status))return sendError(res,409,'当前回合运行中，请等待完成或中断后再分叉。');
+      const body=await parseBody(req);
+      const forkTitle=(typeof body.title==='string' && body.title.trim()) ? body.title.trim().slice(0,140) : `${session.title || '对话'} 分叉`;
+      const requestId=crypto.randomUUID();
+      const result=await new Promise((resolve,reject)=>{
+        const cancel=()=>{const pending=pendingForkRequests.get(requestId);if(!pending)return;pendingForkRequests.delete(requestId);clearTimeout(pending.timer);resolve({ok:false,error:'连接已断开。'});};
+        const timer=setTimeout(()=>{pendingForkRequests.delete(requestId);res.off('close',cancel);reject(new Error('分叉对话超时，请稍后刷新查看。'));},25000);
+        res.once('close',cancel);
+        pendingForkRequests.set(requestId,{deviceId:session.deviceId,title:forkTitle,timer,resolve:val=>{res.off('close',cancel);resolve(val);}});
+        queueCommand(session.deviceId,{type:'forkThread',requestId,sessionId:session.id,threadId:session.threadId,lastTurnId:typeof body.turnId==='string' && body.turnId ? body.turnId : null,lastTurnIndex:Number.isInteger(body.turnIndex) ? body.turnIndex : null,cwd:session.cwd,title:forkTitle,...(usesDesktop(session)?{executionOwner:'desktop'}:{})});
+      });
+      if(!result.ok)return sendError(res,409,result.error);
+      return sendJson(res,201,result);
+    } catch(error){return sendError(res,400,error.message);}
+  }
+  const renameRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/rename$/);
+  if (renameRoute && req.method === 'POST') {
+    const session = sessions.get(decodeURIComponent(renameRoute[1]));
+    if (!session || session.hidden) return sendError(res, 404, '对话不可用。');
+    try {
+      const body = await parseBody(req);
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      if (!title || [...title].length > 160) return sendError(res, 400, '标题长度需为 1–160 个字符。');
+      if (!session.threadId) return sendError(res, 409, '对话尚未就绪，暂不能重命名。');
+      const device = devices.get(session.deviceId);
+      if (!device?.online) return sendError(res, 409, '执行设备离线，暂不能重命名。');
+      if (usesDesktop(session) && device.nativeDesktop?.connected && !device.nativeDesktop?.capabilities?.threadActions) {
+        return sendJson(res, 409, { error: '需先重启一次桌面 Codex 以启用重命名同步（待桌面任务结束后重启即可）。', needsDesktopRestart: true });
+      }
+      const result = await dispatchThreadAction(res, session, 'rename', { title });
+      if (!result.ok) return sendJson(res, 409, { error: result.error, ...(result.needsDesktopRestart ? { needsDesktopRestart: true } : {}) });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+  const archiveRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/archive$/);
+  if (archiveRoute && req.method === 'POST') {
+    const session = sessions.get(decodeURIComponent(archiveRoute[1]));
+    try {
+      const body = await parseBody(req);
+      const archived = body.archived === undefined ? true : Boolean(body.archived);
+      if (!session || (session.hidden && (archived || !session.archived))) return sendError(res, 404, '对话不可用。');
+      if (!session.threadId) {
+        if (archived) {
+          setSessionArchived(session, true);
+          runnerThreadSignatures.delete(session.deviceId);
+          updateProjectSubscriptions(session.deviceId);
+          publishSnapshot();
+          return sendJson(res, 200, { ok: true, archived: true, unmaterialized: true });
+        }
+        return sendError(res, 409, '对话尚未就绪，暂不能归档。');
+      }
+      const device = devices.get(session.deviceId);
+      if (!device?.online) return sendError(res, 409, '执行设备离线，暂不能归档。');
+      if (['running', 'starting', 'waiting_approval', 'waiting_input', 'interrupting'].includes(session.status)) {
+        return sendError(res, 409, '当前回合运行中，请等待完成或中断后再操作。');
+      }
+      if (usesDesktop(session) && device.nativeDesktop?.connected && !device.nativeDesktop?.capabilities?.threadActions) {
+        return sendJson(res, 409, { error: '需先重启一次桌面 Codex 以启用归档同步（待桌面任务结束后重启即可）。', needsDesktopRestart: true });
+      }
+      const result = await dispatchThreadAction(res, session, archived ? 'archive' : 'unarchive');
+      if (!result.ok) return sendJson(res, 409, { error: result.error, ...(result.needsDesktopRestart ? { needsDesktopRestart: true } : {}) });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+  const deleteSessionRoute = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+  if (deleteSessionRoute && req.method === 'DELETE') {
+    const session = sessions.get(decodeURIComponent(deleteSessionRoute[1]));
+    if (!session || (session.hidden && !session.archived)) return sendError(res, 404, '对话不可用。');
+    try {
+      const isEmptyLocal = session.source !== 'imported' && !(session.turnCount > 0) && !(session.turns?.length > 0) && !(session.events || []).some(e => e.type === 'user_message');
+      if (!session.threadId) {
+        removeSessionLocally(session, session.deviceId);
+        return sendJson(res, 200, { ok: true, deleted: true, sessionId: session.id, unmaterialized: true });
+      }
+      const device = devices.get(session.deviceId);
+      if (isEmptyLocal && (!device?.online || (usesDesktop(session) && device.nativeDesktop?.connected && !device.nativeDesktop?.capabilities?.threadActions))) {
+        removeSessionLocally(session, session.deviceId);
+        return sendJson(res, 200, { ok: true, deleted: true, sessionId: session.id, unmaterialized: true });
+      }
+      if (!device?.online) return sendError(res, 409, '执行设备离线，暂不能删除。');
+      if (['running', 'starting', 'waiting_approval', 'waiting_input', 'interrupting'].includes(session.status)) {
+        return sendError(res, 409, '当前回合运行中，请等待完成或中断后再删除。');
+      }
+      if (usesDesktop(session) && device.nativeDesktop?.connected && !device.nativeDesktop?.capabilities?.threadActions) {
+        return sendJson(res, 409, { error: '需先重启一次桌面 Codex 以启用删除同步（待桌面任务结束后重启即可）。', needsDesktopRestart: true });
+      }
+      const result = await dispatchThreadAction(res, session, 'delete');
+      if (!result.ok) return sendJson(res, 409, { error: result.error, ...(result.needsDesktopRestart ? { needsDesktopRestart: true } : {}) });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+  const compactRoute = pathname.match(/^\/api\/sessions\/([^/]+)\/compact$/);
+  if (compactRoute && req.method === 'POST') {
+    const session = sessions.get(decodeURIComponent(compactRoute[1]));
+    if (!session || session.hidden) return sendError(res, 404, '对话不可用。');
+    try {
+      if (!session.threadId) return sendError(res, 409, '对话尚未就绪，暂不能压缩上下文。');
+      const device = devices.get(session.deviceId);
+      if (!device?.online) return sendError(res, 409, '执行设备离线，暂不能压缩上下文。');
+      if (['running', 'starting', 'waiting_approval', 'waiting_input', 'interrupting'].includes(session.status)) {
+        return sendError(res, 409, '当前回合运行中，请等待完成或中断后再压缩上下文。');
+      }
+      if (usesDesktop(session) && device.nativeDesktop?.connected && !device.nativeDesktop?.capabilities?.compact) {
+        return sendJson(res, 409, { error: '需先重启一次桌面 Codex 以启用上下文压缩（待桌面任务结束后重启即可）。', needsDesktopRestart: true });
+      }
+      const result = await dispatchThreadAction(res, session, 'compact');
+      if (!result.ok) return sendJson(res, 409, { error: result.error, ...(result.needsDesktopRestart ? { needsDesktopRestart: true } : {}) });
+      return sendJson(res, 200, result);
+    } catch (error) { return sendError(res, 400, error.message); }
+  }
+  const handoffT3Route = pathname.match(/^\/api\/sessions\/([^/]+)\/handoff-t3$/);
+  if (handoffT3Route && req.method === 'POST') {
+    const session = sessions.get(decodeURIComponent(handoffT3Route[1]));
+    if (!session || session.hidden) return sendError(res, 404, '对话不可用。');
+    try {
+      const body = await parseBody(req);
+      const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+      if (!projectId) return sendError(res, 400, '请选择目标 T3 项目。');
+      const modelSelection = body.modelSelection;
+      if (!modelSelection?.instanceId || !modelSelection?.model) {
+        return sendError(res, 400, '请选择目标 T3 模型。');
+      }
+      const info = await t3Bridge.discover();
+      if (!info.available) {
+        return sendError(res, 503, info.reason || '本机 T3 Code 未启动或无法连接。');
+      }
+      const handoff = await buildCodexHandoffPrompt({
+        threadId: session.threadId,
+        title: session.title,
+        cwd: session.cwd,
+        fallbackEvents: session.events || [],
+        maxTurns: body.maxTurns ?? 12,
+        extraInstruction: body.extraInstruction || ''
+      });
+      const finalTitle = String(body.title || '').trim() || session.title || '来自 Codex 的交接';
+      const sendImmediately = Boolean(body.sendImmediately);
+      const created = await t3Bridge.createThread({
+        projectId,
+        title: finalTitle,
+        modelSelection,
+        runtimeMode: body.runtimeMode || 'full-access',
+        interactionMode: body.interactionMode || 'default',
+        text: sendImmediately ? handoff.prompt : ''
+      });
+      const t3Path = info.environmentId
+        ? `/threads/${encodeURIComponent(info.environmentId)}/${encodeURIComponent(created.threadId)}`
+        : '/?t3embed=1';
+      return sendJson(res, 201, {
+        ok: true,
+        sent: sendImmediately,
+        prompt: handoff.prompt,
+        threadId: created.threadId,
+        projectId,
+        environmentId: info.environmentId || null,
+        title: finalTitle,
+        includedTurns: handoff.includedTurns,
+        totalTurns: handoff.totalTurns,
+        touchedFilesCount: handoff.touchedFiles.length,
+        t3Path
+      });
+    } catch (error) {
+      const status = /请选择|无效|不能超过|最多|请输入/.test(error.message) ? 400 : /未启动|无法连接|超时/.test(error.message) ? 503 : 500;
+      return sendError(res, status, error.message);
+    }
   }
   const sessionTurn = pathname.match(/^\/api\/sessions\/([^/]+)\/turns$/);
   if (sessionTurn && req.method === 'POST') {
@@ -1797,15 +3530,17 @@ async function route(req, res) {
       if (!text && !attachments.length && !context.length) return sendError(res, 400, '请输入消息或添加图片。');
       if (!steer) Object.assign(session, sessionOptions(body, session, session.deviceId));
       if (!session.threadId) return sendError(res,409,'对话尚未就绪，输入已保留，请稍后重试。');
-      if (!steer) session.status = 'running';
-      session.pendingSend = { at:Date.now(), previousTurnId:session.turns?.at(-1)?.id };
+      const now = Date.now();
+      if (!steer) { session.status = 'running'; session.activeTurnStartedAt = now; session.lastUserMessageAt = now; limitRecovery.clearSession(session.id); }
+      if(sessionSettled(preferences,session.id)){setSessionSettled(preferences,session.id,false);savePreferences();}
+      session.pendingSend = { at:now, previousTurnId:session.turns?.at(-1)?.id };
       const native = devices.get(session.deviceId)?.nativeDesktop;
       const desktop = usesDesktop(session);
       const command={...turnCommand(session,text,attachments,context),...(steer ? {mode:'steer',expectedTurnId:session.activeTurnId} : {}),...(desktop ? {executionOwner:'desktop'} : {}),...(check ? {deliveryId:check.id} : {})};
       if (steer) for (const key of ['model','effort','permission','serviceTier']) delete command[key];
       deliveries.add(check,session,{queued:true},command);
       queueCommand(session.deviceId, command);
-      record(session, { type: 'user_message', sessionId: session.id, ...(steer ? {turnId:session.activeTurnId} : {}), text, context, images: attachments.map(({dataUrl, ...image}) => image), at: Date.now() });
+      record(session, { type: 'user_message', sessionId: session.id, ...(steer ? {turnId:session.activeTurnId} : {}), text, context, images: attachments.map(({dataUrl, ...image}) => image), at: now });
       publishSession(session);
       return sendJson(res, 202, { queued: true,...(check ? {delivery:deliveryResult(deliveries.get(check.id))} : {}) });
     } catch (error) { return sendError(res, 400, error.message); }
@@ -1825,22 +3560,45 @@ async function route(req, res) {
     const turn=session.turns?.find(turn=>turn.id === question.turnId);
     if (turn && !['inProgress','running'].includes(turn.status)) return sendError(res,409,'本回合已结束，不能再次回答。');
     try {
-      const {answers:input}=await parseBody(req);
+      const body=await parseBody(req);
+      const input=body?.answers;
+      const uploadedAttachments=attachmentsFor({attachments:body?.attachments});
+      const materializedAttachments=[];
+      if(uploadedAttachments.length){
+        const folder=path.join(dataDir,'question-attachments');
+        fs.mkdirSync(folder,{recursive:true});
+        for(const att of uploadedAttachments){
+          const raw=JSON.parse(fs.readFileSync(path.join(dataDir,'uploads',att.id+'.json'),'utf8'));
+          const decoded=decodeImage(raw.dataUrl);
+          const ext=({'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'})[decoded.mime]||'png';
+          const outPath=path.join(folder,att.id+'.'+ext);
+          if(!fs.existsSync(outPath))fs.writeFileSync(outPath,decoded.bytes);
+          materializedAttachments.push({id:att.id,name:att.name,path:outPath});
+        }
+      }
       const questions=normalizeQuestions(question.questions,itemId,question.delivery);
       if (!questions.length) throw new Error('问题内容不可用，请刷新后重试。');
-      const answers=validateQuestionAnswers(questions,input);
+      const normalizedInput={...(input&&typeof input==='object'&&!Array.isArray(input)?input:{})};
+      if(materializedAttachments.length){
+        for(const q of questions){
+          if(!String(normalizedInput[q.id]||'').trim())normalizedInput[q.id]='（已附图片）';
+        }
+      }
+      const answers=validateQuestionAnswers(questions,normalizedInput);
       if (question.answerState === 'sending' || question.questionAnswers) return sendError(res,409,'这个问题已提交，请等待同步。');
       const pending=pendingQuestions.get(`${session.id}:${itemId}`);
       if (pending) {
         if (pending.submitting) return sendError(res,409,'这个问题已提交，请等待同步。');
         if (pending.origin === 'desktop' && (!devices.get(session.deviceId)?.nativeDesktop?.connected || !devices.get(session.deviceId)?.nativeDesktop?.capabilities?.serverRequests)) return sendError(res,409,'桌面的提问连接尚未就绪。');
+        const pathNote=materializedAttachments.length?`\n附图：${materializedAttachments.map(a=>a.path.replaceAll('\\','/')).join('、')}`:'';
+        const rpcAnswers=Object.fromEntries(Object.entries(answers).map(([id,answer],idx)=>[id,{answers:[answer+(idx===0?pathNote:'')]}]));
         pending.submitting=true; pending.answers=answers;
-        queueCommand(session.deviceId,{type:'respond',sessionId:session.id,threadId:session.threadId,itemId,executionOwner:pending.origin,requestId:pending.requestId,result:{answers:Object.fromEntries(Object.entries(answers).map(([id,answer])=>[id,{answers:[answer]}]))}});
+        queueCommand(session.deviceId,{type:'respond',sessionId:session.id,threadId:session.threadId,itemId,executionOwner:pending.origin,requestId:pending.requestId,result:{answers:rpcAnswers}});
         updateQuestion(session,itemId,{answerState:'sending',questionError:null});
       } else {
         if (question.delivery !== 'async') return sendError(res,409,'这个提问需要在桌面 Codex 回答。');
         updateQuestion(session,itemId,{answerState:'sending',questionError:null});
-        queueCommand(session.deviceId,{type:'answerQuestion',sessionId:session.id,threadId:session.threadId,itemId,questions,answers});
+        queueCommand(session.deviceId,{type:'answerQuestion',sessionId:session.id,threadId:session.threadId,itemId,questions,answers,...(materializedAttachments.length?{attachments:materializedAttachments}:{})});
       }
       return sendJson(res,202,{queued:true});
     } catch(error) { return sendError(res,400,error.message); }
@@ -1881,43 +3639,187 @@ async function route(req, res) {
     } catch (error) { return sendError(res, 400, error.message); }
   }
 
-  return serveStatic(pathname, res);
+  return serveStatic(pathname, res, url);
 }
 
-function serveStatic(pathname, res) {
+let mermaidViewBundle;
+async function serveStatic(pathname, res, url = null) {
+  if (pathname.startsWith('/relay-assets/')) {
+    const bundle = await assetBundler.get();
+    if (serveBundledAsset(pathname, res.req, res, bundle)) return;
+    return sendError(res, 404, 'not found');
+  }
   const requested = pathname === '/' ? '/index.html' : pathname;
   const safePath = path.normalize(requested).replace(/^([.][.][\\/])+/, '');
   const filePath = path.join(publicDir, safePath);
-  if (!filePath.startsWith(publicDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) return sendError(res, 404, 'not found');
+  if (requested === '/mermaid-view.js' && !fs.existsSync(filePath)) {
+    mermaidViewBundle ||= import('./mermaid-bundle.mjs')
+      .then(({ buildMermaidView }) => buildMermaidView(root))
+      .then(result => result.outputFiles[0].contents)
+      .catch(error => { mermaidViewBundle = null; throw error; });
+    return sendText(res, 200, await mermaidViewBundle, 'text/javascript; charset=utf-8', { cacheControl: 'no-cache', validate: true });
+  }
+  if (!filePath.startsWith(publicDir) || !fs.existsSync(filePath)) return sendError(res, 404, 'not found');
+  const stat = fs.statSync(filePath);
+  if (stat.isDirectory()) return sendError(res, 404, 'not found');
   const ext = path.extname(filePath);
   const types = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8', '.json':'application/json; charset=utf-8', '.webmanifest':'application/manifest+json; charset=utf-8', '.svg':'image/svg+xml', '.png':'image/png' };
+  const type = types[ext] || 'application/octet-stream';
   const computerName=preferences.deviceNames?.[localDeviceId] || process.env.CODEX_RELAY_LOCAL_DEVICE_NAME;
   const iconTheme=preferences.deviceIconThemes?.[localDeviceId]||'auto';
-  let body;
-  if(requested==='/notification-worker.js'){const icon=applicationIcon(publicDir,computerName,iconTheme);body=applicationWorker(publicDir,computerName+':'+icon.version,icon.small);}
-  else if(requested==='/manifest.webmanifest')body=JSON.stringify(applicationManifest(publicDir,computerName,iconTheme));
-  else if(requested==='/index.html'){const icon=applicationIcon(publicDir,computerName,iconTheme);body=fs.readFileSync(filePath,'utf8').replace('href="/app-icon-192.png"',`href="${icon.small}"`).replace('href="/app-icon.svg"',`href="${icon.svg}"`);}
-  else body=fs.readFileSync(filePath);
-  return sendText(res, 200, body, types[ext] || 'application/octet-stream', { cacheControl: 'no-cache', validate: true });
+  if(requested==='/notification-worker.js'){const icon=applicationIcon(publicDir,computerName,iconTheme);const bundle=await assetBundler.get();return sendText(res,200,applicationWorker(publicDir,computerName+':'+icon.version,icon.small,bundle),type,{cacheControl:'no-cache',validate:true});}
+  if(requested==='/manifest.webmanifest'){return sendText(res,200,JSON.stringify(applicationManifest(publicDir,computerName,iconTheme)),type,{cacheControl:'no-cache',validate:true});}
+  if(requested==='/index.html'){
+    const icon=applicationIcon(publicDir,computerName,iconTheme);
+    const bundle=await assetBundler.get();
+    const key=`${stat.mtimeMs}:${stat.size}:${computerName || ''}:${iconTheme}:${bundle?.js?.hash || ''}:${bundle?.css?.hash || ''}`;
+    if (!indexHtmlCache || indexHtmlCache.key !== key) {
+      let body=fs.readFileSync(filePath,'utf8').replace('href="/app-icon-192.png"',`href="${icon.small}"`).replace('href="/app-icon.svg"',`href="${icon.svg}"`);
+      if(bundle)body=rewriteIndexHtml(body,bundle);
+      const identity=Buffer.from(body,'utf8');
+      const etag='W/"'+crypto.createHash('sha256').update(identity).digest('hex')+'"';
+      const [brRaw,gzipRaw]=identity.length>=1024
+        ? await Promise.all([
+          brotliAsync(identity,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4}}),
+          gzipAsync(identity)
+        ])
+        : [null,null];
+      indexHtmlCache={
+        key,
+        asset:{
+          etag,
+          type,
+          identity,
+          br:brRaw && brRaw.length<identity.length ? brRaw : null,
+          gzip:gzipRaw && gzipRaw.length<identity.length ? gzipRaw : null
+        }
+      };
+    }
+    return sendCachedAsset(res.req,res,indexHtmlCache.asset,{cacheControl:'no-cache'});
+  }
+  const cacheControl = url?.searchParams?.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache';
+  let entry = staticFileCache.get(filePath);
+  if (entry && entry.mtimeMs === stat.mtimeMs && entry.size === stat.size) {
+    staticFileCache.delete(filePath);
+    staticFileCache.set(filePath, entry);
+  } else {
+    const identity = fs.readFileSync(filePath);
+    const etag = 'W/"' + crypto.createHash('sha256').update(identity).digest('hex') + '"';
+    const [brRaw, gzipRaw] = identity.length >= 1024
+      ? await Promise.all([
+        brotliAsync(identity, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } }),
+        gzipAsync(identity)
+      ])
+      : [null, null];
+    entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      asset: {
+        etag,
+        type,
+        identity,
+        br: brRaw && brRaw.length < identity.length ? brRaw : null,
+        gzip: gzipRaw && gzipRaw.length < identity.length ? gzipRaw : null
+      }
+    };
+    staticFileCache.set(filePath, entry);
+    while (staticFileCache.size > 128) {
+      staticFileCache.delete(staticFileCache.keys().next().value);
+    }
+  }
+  return sendCachedAsset(res.req, res, entry.asset, { cacheControl });
 }
 
 const handler=(req,res)=>route(req,res).catch(error=>sendError(res,500,error.message));
 const server = http.createServer(handler);
-const lanAccess=new LanAccess({port,handler});
+const handleT3Upgrade=(req,socket,head)=>void t3NativeProxy.handleUpgrade(req,socket,head);
+server.on('upgrade',handleT3Upgrade);
+const lanAccess=new LanAccess({port,handler,onUpgrade:handleT3Upgrade,saveEnabled:lanAutoStart=>{
+  if(preferences.lanAutoStart===lanAutoStart)return;
+  const next={...preferences,lanAutoStart};
+  savePreferences(next);
+  preferences=next;
+}});
 let embeddedRunner;
+function runDueLimitRecoveries() {
+  for (const entry of limitRecovery.dueEntries(Date.now())) {
+    const session = sessions.get(entry.sessionId);
+    if (!session || session.hidden || session.archived || !session.threadId) {
+      limitRecovery.clearSession(entry.sessionId);
+      continue;
+    }
+    const dev = devices.get(session.deviceId);
+    if (!dev?.online) continue;
+    if (session.pendingSend || session.pendingEdit) continue;
+    if (['running', 'starting', 'waiting_approval', 'waiting_input', 'interrupting'].includes(session.status)) continue;
+    const desktop = usesDesktop(session);
+    if (desktop && !dev.nativeDesktop?.connected) continue;
+    try {
+      limitRecovery.markResuming(session.id);
+      const command = {
+        ...turnCommand(session, entry.prompt, [], []),
+        ...(desktop ? { executionOwner: 'desktop' } : {})
+      };
+      session.status = 'running';
+      session.pendingSend = { at: Date.now(), previousTurnId: session.turns?.at(-1)?.id };
+      queueCommand(session.deviceId, command);
+      record(session, { type: 'user_message', sessionId: session.id, text: entry.prompt, at: Date.now() });
+      publishSession(session);
+    } catch (error) {
+      limitRecovery.markRetryAfterError(session.id, error.message || '自动继续发送失败');
+      publishSession(session);
+    }
+  }
+}
+
+function handleUsageForSnoozes(deviceId, usage) {
+  const getDeviceId = sid => sessions.get(sid)?.deviceId || null;
+  const backfilled = backfillQuotaSnoozes(preferences, { deviceId, usage, getDeviceId });
+  if (backfilled.length) {
+    savePreferences();
+    for (const sid of backfilled) {
+      const s = sessions.get(sid);
+      if (s) publishSession(s);
+    }
+  }
+  runDueSnoozes();
+}
+
+function runDueSnoozes() {
+  const now = Date.now();
+  const getDeviceId = sid => sessions.get(sid)?.deviceId || null;
+  const due = findDueSnoozes(preferences, { now, usageByDevice: accountUsages, getDeviceId });
+  if (!due.length) return;
+  let changedPrefs = false;
+  for (const item of due) {
+    setSessionSnooze(preferences, item.sessionId, null);
+    changedPrefs = true;
+    const session = sessions.get(item.sessionId);
+    if (!session || session.hidden || session.archived) continue;
+    session.snoozeWokeAt = now;
+    session.snoozeWakeReason = item.reason;
+    publishSession(session);
+  }
+  if (changedPrefs) savePreferences();
+}
+
 const pulse=setInterval(()=>{
   for(const [id,peer] of gateway.peers)if(peer.expiresAt<Date.now() || !browserAccess.authorized(peer.req,{touch:false}) || !devices.get(peer.deviceId)?.online){
     gateway.peers.delete(id);if(devices.get(peer.deviceId)?.online)gateway.call(peer.deviceId,'close',{peerId:id}).catch(()=>{});
   }
   broadcast('heartbeat',{at:Date.now()});
+  for(const [res,entry] of t3Subscribers)if(res.destroyed || !writeSse(res,'heartbeat',{at:Date.now()})){t3Subscribers.delete(res);try{entry.unsubscribe?.();}catch{}}
   for(const stream of runnerStreams.values())if(!stream.destroyed)writeSse(stream,'heartbeat',{at:Date.now()});
   for(const device of devices.values()) if(device.online && Date.now()-(device.lastSeen || 0)>35_000){device.online=false;device.runtime='reconnecting';runnerStreams.get(device.id)?.end();broadcast('device',serializeDevice(device));}
+  runDueLimitRecoveries();
+  runDueSnoozes();
 },10_000);
 pulse.unref();
 server.listen(port, host, () => {
   console.log(`Codex Relay listening on http://${host}:${port}`);
   console.log('Runner authentication configured');
   serviceHealth.start();
+  if(loopbackOnly && preferences.lanAutoStart===true)void lanAccess.restore();
   if (process.env.CODEX_RELAY_NO_EMBEDDED !== '1') {
     embeddedRunner = supervise(process.execPath, [path.join(root, 'runner.mjs')], {
       cwd: root,
@@ -1932,9 +3834,11 @@ server.listen(port, host, () => {
 
 function shutdown() {
   lanAccess.close();
-  clearInterval(pulse);serviceHealth.stop();embeddedRunner?.stop();gateway.close();chatgptRelay.close();void remoteBrowser.close();
+  deliveries.close();
+  clearInterval(pulse);serviceHealth.stop();embeddedRunner?.stop();gateway.close();chatgptRelay.close();void t3Bridge.close();void remoteBrowser.close();
   for (const stream of runnerStreams.values()) stream.end();
   for (const res of subscribers.keys()) res.end();
+  for (const [res,entry] of t3Subscribers) { try{entry.unsubscribe?.();}catch{} res.end(); }
   server.close(() => process.exit(0));
   setTimeout(()=>process.exit(0),1500).unref();
 }

@@ -17,3 +17,8 @@ test('ChatGPT Markdown escapes HTML and rejects unsafe links',()=>{
   assert.doesNotMatch(html,/javascript:alert/);
   assert.doesNotMatch(html,/<script>/);
 });
+
+test('indented continuations stay attached to their list item',()=>{
+  const html=renderChatgptMarkdown('- 第一条\n  补充说明\n- 第二条');
+  assert.equal(html,'<ul><li>第一条<br>补充说明</li><li>第二条</li></ul>');
+});

@@ -8,7 +8,7 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 // Run the official CLI's tool loop. Authentication remains in Claude Code's
 // user settings/apiKeyHelper; the router does not read or copy credentials.
-export async function runClaudeAgent({ resolved, task, system = '', mode, cwd, signal, sessionId, effort, runId: requestedRunId, parentRunId, sourceThreadId }) {
+export async function runClaudeAgent({ resolved, task, system = '', mode, cwd, signal, sessionId, effort, runId: requestedRunId, parentRunId, sourceThreadId, projectId }) {
   const provider = resolved.provider;
   const command = provider.command || process.env.CLAUDE_DELEGATE_COMMAND || 'claude';
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(command)) {
@@ -23,7 +23,7 @@ export async function runClaudeAgent({ resolved, task, system = '', mode, cwd, s
   const effectiveCwd = path.resolve(cwd || provider.cwd || process.env.MODEL_DELEGATE_DEFAULT_CWD || process.cwd());
   const run = new AgentRun({ directory: provider.runsDirectory || defaultRunsDirectory(), id: requestedRunId, request: {
     model: resolved.id, alias: resolved.alias, mode, cwd: effectiveCwd, effort: effectiveEffort,
-    task, resumeSessionId: sessionId || null, parentRunId,
+    task, resumeSessionId: sessionId || null, parentRunId, projectId,
     sourceThreadId: sourceThreadId === undefined ? process.env.CODEX_THREAD_ID || null : sourceThreadId
   } });
   const runId = run.state.id;

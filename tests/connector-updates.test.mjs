@@ -54,11 +54,11 @@ test('release signatures survive publisher restart, reject foreign publishers, t
   assert.throws(()=>verifyRelease(manifest,{...source,sequence:5}),/较旧/);
   assert.deepEqual(updateSource(source),source);
   for(const url of ['http://public.example/','http://192.168.1.10/path','http://user:pass@192.168.1.10','http://192.168.1.10/?token=secret','http://999.1.1.1'])assert.throws(()=>updateUrl(url));
-  assert.equal(updateUrl('http://100.85.104.65:4317'),'http://100.85.104.65:4317');
+  assert.equal(updateUrl('http://100.64.0.10:4317'),'http://100.64.0.10:4317');
   assert.equal(updateUrl('http://MY-LAPTOP:4317/'),'http://my-laptop:4317');
   assert.ok(lanUpdateRequest({socket:{remoteAddress:'192.168.1.20'},headers:{}}));
   for(const req of [{socket:{remoteAddress:'8.8.8.8'},headers:{}},{socket:{remoteAddress:'127.0.0.1'},headers:{'x-forwarded-for':'192.168.1.20'}}])assert.equal(lanUpdateRequest(req),false);
-  assert.ok(lanUpdateRequest({socket:{remoteAddress:'100.98.250.84'},headers:{}}));
+  assert.ok(lanUpdateRequest({socket:{remoteAddress:'100.64.0.20'},headers:{}}));
 });
 
 test('automatic LAN update keeps authorization, queued work, address and the running bridge; same-version check does not restart',async t=>{
@@ -138,21 +138,40 @@ test('the long-lived Relay service uses one stable Node path across versioned up
   await ensureStableRuntime(directory,next);assert.equal((await fs.readFile(stable)).toString(),'MZ-next');
 });
 
+test('ensureStableRuntime skips replacing identical locked runtime and falls back when differing runtime is locked',{skip:process.platform!=='win32'},async t=>{
+  const directory=await folder(t),old=path.join(directory,'old'),next=path.join(directory,'next');
+  await fs.mkdir(path.join(old,'runtime'),{recursive:true});await fs.mkdir(path.join(next,'runtime'),{recursive:true});
+  await fs.copyFile(process.execPath,path.join(old,'runtime','node.exe'));
+  await fs.copyFile(process.execPath,path.join(next,'runtime','node.exe'));
+  const stable=await ensureStableRuntime(directory,old);
+  const {spawn}=await import('node:child_process');
+  const holder=spawn(stable,['-e','setTimeout(()=>{}, 15000)'],{windowsHide:true});
+  try{
+    await new Promise(resolve=>setTimeout(resolve,400));
+    assert.equal(await ensureStableRuntime(directory,next),stable);
+    await fs.writeFile(path.join(next,'runtime','node.exe'),Buffer.from('MZ-different-runtime'));
+    assert.equal(await ensureStableRuntime(directory,next),path.join(next,'runtime','node.exe'));
+  }finally{
+    if(holder.exitCode===null){const exited=new Promise(resolve=>holder.once('exit',resolve));try{holder.kill();}catch{}await exited;}
+    await new Promise(resolve=>setTimeout(resolve,150));
+  }
+});
+
 test('computer-name updates fall back to private IPv4 while retaining the pinned signature',async t=>{
   const f=await fixture(t),source=await json(path.join(f.state,'update-source.json'));
   const manifest=await (await fetch(f.url+'/api/connector-updates/manifest')).json(),seen=[];
   const result=await availableRelease({...source,urls:['http://publisher-pc:4317']},{
-    resolve:async(name,options)=>{assert.equal(name,'publisher-pc');assert.equal(options.family,4);return [{address:'100.85.104.65',family:4},{address:'8.8.8.8',family:4},{address:'127.0.0.1',family:4},{address:'192.168.0.213',family:4}];},
+    resolve:async(name,options)=>{assert.equal(name,'publisher-pc');assert.equal(options.family,4);return [{address:'100.64.0.10',family:4},{address:'8.8.8.8',family:4},{address:'127.0.0.1',family:4},{address:'192.168.1.20',family:4}];},
     fetcher:async url=>{seen.push(url);return url.includes('publisher-pc') ? new Response('',{status:403}) : Response.json(manifest);}
   });
-  assert.equal(result.url,'http://100.85.104.65:4317');assert.equal(result.manifest.version,f.version);
-  assert.deepEqual(seen,['http://publisher-pc:4317/api/connector-updates/manifest','http://100.85.104.65:4317/api/connector-updates/manifest','http://192.168.0.213:4317/api/connector-updates/manifest']);
-  await assert.rejects(()=>availableRelease({...source,urls:['http://publisher-pc:4317']},{resolve:async()=>[{address:'192.168.0.213',family:4}],fetcher:async()=>Response.json({...manifest,sha256:'a'.repeat(64)})}),/签名校验失败/);
+  assert.equal(result.url,'http://100.64.0.10:4317');assert.equal(result.manifest.version,f.version);
+  assert.deepEqual(seen,['http://publisher-pc:4317/api/connector-updates/manifest','http://100.64.0.10:4317/api/connector-updates/manifest','http://192.168.1.20:4317/api/connector-updates/manifest']);
+  await assert.rejects(()=>availableRelease({...source,urls:['http://publisher-pc:4317']},{resolve:async()=>[{address:'192.168.1.20',family:4}],fetcher:async()=>Response.json({...manifest,sha256:'a'.repeat(64)})}),/签名校验失败/);
 });
 
 test('unreachable updates report address and actual failure; name resolution is bounded',async t=>{
   const f=await fixture(t),source=await json(path.join(f.state,'update-source.json'));
-  await assert.rejects(()=>availableRelease({...source,urls:['http://192.168.0.213:4317']},{fetcher:async()=>{throw new TypeError('fetch failed',{cause:{code:'ECONNREFUSED'}});}}),/192\.168\.0\.213:4317：连接被拒绝/);
+  await assert.rejects(()=>availableRelease({...source,urls:['http://192.168.1.20:4317']},{fetcher:async()=>{throw new TypeError('fetch failed',{cause:{code:'ECONNREFUSED'}});}}),/192\.168\.1\.20:4317：连接被拒绝/);
   const began=Date.now();
   await assert.rejects(()=>availableRelease({...source,urls:['http://publisher-pc:4317']},{timeout:30,resolve:()=>new Promise(()=>{}),fetcher:async()=>new Response('',{status:403})}),/HTTP 403.*电脑名解析超时/);
   assert.ok(Date.now()-began<1000);
@@ -255,4 +274,44 @@ test('the live publisher serves signed releases without a browser grant and reje
   assert.equal((await fetch(base+'/api/sessions',{headers:{'x-forwarded-for':'192.168.1.20'}})).status,401);
   assert.equal((await fetch(base+'/api/sessions',{headers:{origin:'http://untrusted.fixture'}})).status,403);
   const runtime=await (await fetch(base+'/api/runtime')).json();assert.equal(runtime.connectorUpdateRevision,1);
+});
+
+test('LAN OTA supports legacy connector filename, legacyLan layout, and hybrid mode updater/runtime',async()=>{
+  const {validReleaseFilename}=await import('../src/connector-updates.mjs');
+  assert.equal(validReleaseFilename('connector-'+'a'.repeat(20)+'.zip'),true);
+  assert.equal(validReleaseFilename('CodexRemote-Portable-v0.2.1-win-x64.zip'),true);
+  const releaseSrc=await fs.readFile(new URL('../src/connector-release.mjs',import.meta.url),'utf8');
+  assert.match(releaseSrc,/legacyLan\s*=\s*false/);
+  assert.match(releaseSrc,/connector-\$\{?version\}?\.zip|'connector-'\+version\+'\.zip'/);
+  assert.match(releaseSrc,/replaceAll\('"..\/public\/', '"\.\/public\/'\)/);
+  const clientSrc=await fs.readFile(new URL('../src/connector-client.mjs',import.meta.url),'utf8');
+  assert.equal((clientSrc.match(/\['independent','hybrid'\]\.includes\(before\.config\.mode\)/g) || []).length,2);
+  const runtimeSrc=await fs.readFile(new URL('../src/connector-runtime.mjs',import.meta.url),'utf8');
+  assert.match(runtimeSrc,/hub-link\.json/);
+  assert.match(runtimeSrc,/mode:'hybrid'/);
+});
+
+test('/u helper page, /u.json source, and /u.exe installer serve on LAN and reject unauthenticated proxied access',async t=>{
+  const directory=await folder(t),reserve=createServer();await new Promise(resolve=>reserve.listen(0,'127.0.0.1',resolve));const port=reserve.address().port;await new Promise(resolve=>reserve.close(resolve));
+  const pkg=JSON.parse(await fs.readFile(new URL('../package.json',import.meta.url),'utf8'));
+  const key=await releaseSigningKey(directory);
+  const setupName='CodexRemote-Setup-v'+pkg.version+'-win-x64.exe';
+  await fs.mkdir(path.join(directory,'releases'),{recursive:true});
+  await fs.writeFile(path.join(directory,'releases',setupName),Buffer.from('MZ-setup-fixture'));
+  const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('..',import.meta.url),windowsHide:true,env:{...process.env,PORT:String(port),HOST:'127.0.0.1',CODEX_RELAY_NO_EMBEDDED:'1',CODEX_RELAY_PARENT_PIPE:'1',CODEX_RELAY_DATA_DIR:directory}});
+  t.after(async()=>{if(child.exitCode===null){const ended=new Promise(resolve=>child.once('exit',resolve));child.stdin.end();const timer=setTimeout(()=>child.kill(),3000);await ended;clearTimeout(timer);}});
+  await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('helper startup timeout')),8000);child.on('error',reject);child.stdout.on('data',data=>{if(String(data).includes('listening')){clearTimeout(timer);resolve();}});child.stderr.resume();});
+  const base='http://127.0.0.1:'+port;
+  const page=await fetch(base+'/u');assert.equal(page.status,200);
+  const html=await page.text();assert.match(html,/href="\/u\.exe"/);assert.match(html,/href="\/u\.json\?download=1"/);
+  const jsonRes=await fetch(base+'/u.json?download=1');assert.equal(jsonRes.status,200);
+  assert.match(jsonRes.headers.get('content-disposition') || '',/update-source\.json/);
+  const sourceJson=await jsonRes.json();
+  assert.equal(sourceJson.schema,1);assert.equal(sourceJson.publicKey,key.publicKey);assert.equal(sourceJson.sequence,1);assert.ok(Array.isArray(sourceJson.urls)&&sourceJson.urls.length);
+  const exeRes=await fetch(base+'/u.exe');assert.equal(exeRes.status,200);
+  assert.deepEqual(Buffer.from(await exeRes.arrayBuffer()),Buffer.from('MZ-setup-fixture'));
+  for(const p of ['/u','/u.json','/u.exe','/api/connector-updates/source','/api/connector-updates/installer']){
+    assert.equal((await fetch(base+p,{headers:{'x-forwarded-for':'1.2.3.4'}})).status,403);
+  }
+  assert.equal((await fetch(base+'/u.json',{method:'POST'})).status,405);
 });

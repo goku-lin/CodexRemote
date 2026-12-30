@@ -35,6 +35,15 @@ test('hub forwarding and device-local writes share receipts; scoped images, mirr
   assert.equal(snapshot.devices.length,1);assert.equal(snapshot.devices[0].id,config.id);
   assert.equal((await post(hub.base,'/api/runner/'+config.id+'/events',{type:'device_snapshot',snapshot},config.token)).status,202);
   const bad=structuredClone(snapshot);bad.sessions[0].deviceId='local';assert.equal((await post(hub.base,'/api/runner/'+config.id+'/events',{type:'device_snapshot',snapshot:bad},config.token)).status,400);
+  const staleId='pc-00000000-0000-4000-8000-000000000999';
+  const withStale=structuredClone(snapshot);
+  withStale.sessions.push({...withStale.sessions[0],id:'stale-session-1',deviceId:staleId});
+  withStale.projects.push({...withStale.projects[0],id:'stale-project-1',deviceId:staleId});
+  assert.equal((await post(hub.base,'/api/runner/'+config.id+'/events',{type:'device_snapshot',snapshot:withStale},config.token)).status,202);
+  const hubAfterStale=await (await fetch(hub.base+'/api/bootstrap')).json();
+  assert.equal(hubAfterStale.sessions.some(s=>s.id==='stale-session-1'||s.deviceId===staleId),false,'stale pre-hybrid session must be dropped');
+  assert.equal(hubAfterStale.projects.some(p=>p.id==='stale-project-1'||p.deviceId===staleId),false,'stale pre-hybrid project must be dropped');
+  assert.equal(hubAfterStale.sessions.some(s=>s.deviceId===config.id),true,'own sessions must still be ingested');
   const requestId=crypto.randomUUID(),body={deviceId:config.id,cwd:'D:/Project',title:'只验证路由',prompt:'fixture',executionMode:'runner',requestId};
   const direct=await (await post(local.base,'/api/sessions',body)).json();
   const forwarded=await (await post(hub.base,'/api/sessions',body)).json();

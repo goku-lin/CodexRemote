@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -8,7 +9,9 @@ import {projectRoot} from './layout.mjs';
 import {availableRelease,updateSource} from './connector-updates.mjs';
 import {setMaintenancePassword} from './maintenance-auth.mjs';
 import {accountSwitcherStatus,openAccountSwitcher} from './account-switcher.mjs';
-import {initializeUpdateSource} from './connector-client.mjs';
+import {initializeUpdateSource,stopConnector,verifyRunning} from './connector-client.mjs';
+import {readHubLink,saveHubLink,removeHubLink,enrollWithHub} from './hub-link.mjs';
+import {readPortableIntegrationStatus} from './portable-integration.mjs';
 
 const execute=promisify(execFile);
 const json=async file=>JSON.parse((await fs.readFile(file,'utf8')).replace(/^\ufeff/,''));
@@ -61,8 +64,21 @@ export async function managerStatus(context,options={}){
   const launch=await json(path.join(context.dataDir,'native-desktop-launch.json')).catch(()=>null);
   const current=context.home?await json(path.join(context.home,'current.json')).catch(()=>null):null;
   const manager=context.home?await json(path.join(context.home,'manager.json')).catch(()=>null):null;
+  let hubLink=null,integration=null;
+  if(context.home){
+    const savedHub=await readHubLink(context.dataDir).catch(()=>null);
+    if(savedHub){
+      hubLink={linked:true,id:savedHub.id,name:savedHub.name,servers:savedHub.servers,port:savedHub.port};
+    }else{
+      const updateCfg=await json(path.join(context.dataDir,'update-source.json')).catch(()=>null);
+      const suggestedUrls=Array.isArray(updateCfg?.urls)?updateCfg.urls.filter(u=>typeof u==='string' && !/^http:\/\/127\./.test(u)):[];
+      hubLink={linked:false,suggestedUrls};
+    }
+    integration=await readPortableIntegrationStatus(context.home).catch(()=>null);
+  }
   return {health:values[0],runtime:values[1],maintenance:values[2],online:Boolean(values[1]),cliVersion:launch?.cliVersion || null,
     version:current?.version || '本机开发目录',managerVersion:manager?.version || current?.version || '本机开发目录',executors:await executorInventory(context),accountSwitcher:await accountSwitcherStatus(context,options),
+    ...(context.home?{hubLink,integration}:{}),
     job:values[2]?.job || null,localError:values[1]?null:'本机后台未响应；可点“仅启动服务”。'};
 }
 async function runScript(file,args,context,run){
@@ -98,6 +114,44 @@ export async function managerAction(request,context,options={}){
       const currentVersion=release.manifest.version===current.version;
       return {message:currentVersion?'连接器已是最新发布版本。':'发现新版：'+(release.release?.name || release.manifest.version)+'。点击“安装连接器更新”，有运行任务时会暂缓。',
         update:{status:currentVersion?'current':'available',version:release.manifest.version,release:release.release || null}};
+    }
+    case 'hub-link':{
+      if(!context.home)throw new Error('本机工作目录无需配对。');
+      if(request.confirmNetwork!==true)throw new Error('连接主电脑会短暂重启本机服务，请先确认。');
+      const connectorConfig=await json(path.join(context.dataDir,'connector.json'));
+      const current=await json(path.join(context.home,'current.json'));
+      let servers=typeof request.server==='string' && request.server.trim()
+        ? request.server.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean)
+        : [];
+      if(!servers.length){
+        const updateCfg=await json(path.join(context.dataDir,'update-source.json')).catch(()=>null);
+        servers=Array.isArray(updateCfg?.urls)?updateCfg.urls:[];
+      }
+      const linked=await enrollWithHub({
+        servers,
+        code:String(request.code || '').trim(),
+        name:String(request.name || connectorConfig.name || os.hostname()).trim(),
+        cwd:connectorConfig.cwd || context.home,
+        port:connectorConfig.port || 4317,
+        mergeHubUrls:true,
+        fetcher:options.fetcher
+      });
+      await saveHubLink(context.dataDir,linked);
+      await (options.stopRunning || stopConnector)(connectorConfig);
+      await runScript(path.join(context.home,'runtime','service.ps1'),['start'],context,run);
+      await (options.verify || verifyRunning)(context.home,current.version);
+      return {message:'已连回主电脑（双模生效）：'+linked.name+' → '+linked.servers.join('、')};
+    }
+    case 'hub-unlink':{
+      if(!context.home)throw new Error('本机工作目录无需断开。');
+      if(request.confirmNetwork!==true)throw new Error('断开互联会短暂重启本机服务，请先确认。');
+      const connectorConfig=await json(path.join(context.dataDir,'connector.json'));
+      const current=await json(path.join(context.home,'current.json'));
+      await removeHubLink(context.dataDir);
+      await (options.stopRunning || stopConnector)(connectorConfig);
+      await runScript(path.join(context.home,'runtime','service.ps1'),['start'],context,run);
+      await (options.verify || verifyRunning)(context.home,current.version);
+      return {message:'已断开主电脑互联，恢复纯独立模式。'};
     }
     case 'update':{
       if(!context.home)throw new Error('本机工作目录请使用“刷新后台代码”。');

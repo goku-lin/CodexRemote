@@ -1,7 +1,7 @@
 export class ProjectSorter {
-  constructor({container,onMove,onBusy=()=>{},canStart=()=>true,holdMs=220,
-    frame=callback=>setTimeout(callback,16),cancelFrame=clearTimeout}) {
-    Object.assign(this,{container,onMove,onBusy,canStart,holdMs,frame,cancelFrame});
+  constructor({container,onMove,canStart=()=>true,holdMs=220,
+    frame=callback=>setTimeout(callback,16),cancelFrame=id=>clearTimeout(id)}) {
+    Object.assign(this,{container,onMove,canStart,holdMs,frame,cancelFrame});
     this.drag=null;this.scrollFrame=null;
     container.onpointerdown=event=>this.down(event);
     container.onpointermove=event=>this.move(event);
@@ -28,7 +28,7 @@ export class ProjectSorter {
     if(!this.container.contains(drag.row)){this.cancel();return;}
     clearTimeout(drag.timer);drag.active=true;
     drag.row.classList.add('is-dragging');this.container.classList.add('is-sorting');
-    this.onBusy(true);this.scroll();
+    this.scroll();
   }
   move(event) {
     const drag=this.drag;if(event.pointerId!==drag?.pointerId)return;
@@ -62,7 +62,6 @@ export class ProjectSorter {
     drag.row.classList.remove('is-dragging');this.container.classList.remove('is-sorting');
     if(cancelled && drag.active){const others=this.rows().filter(row=>row!==drag.row);this.container.insertBefore(drag.row,others[drag.original] || null);}
     if(this.container.hasPointerCapture?.(drag.pointerId))this.container.releasePointerCapture(drag.pointerId);
-    if(drag.active)this.onBusy(false);
     if(!cancelled && drag.active && drag.index!==drag.original)this.onMove(drag.id,drag.index);
   }
   cancel(){this.finish(true);}

@@ -53,3 +53,47 @@ export function prepareMessageEdit(thread, command) {
   if(!input.length)throw new Error('请输入消息或保留原图片。');
   return {input,prefixLength,numTurns:thread.turns.length-index,beforeTurnId:thread.turns[index].id};
 }
+
+function restoredImagesFrom(item) {
+  const out=[];
+  for(const part of (item.content || [])) {
+    if(!['image','localImage','input_image','local_image'].includes(part.type))continue;
+    if(part.type==='localImage' || part.type==='local_image') {
+      if(part.path)out.push({type:'localImage',path:part.path});
+    } else {
+      const url=part.url || part.image_url?.url || part.image_url;
+      if(url)out.push({type:'image',url});
+    }
+  }
+  if(!out.length) {
+    for(const image of (item.images || [])) {
+      if(image?.path)out.push({type:'localImage',path:image.path});
+      else if(image?.url)out.push({type:'image',url:image.url});
+      else if(image?.ref)out.push({ref:image.ref});
+    }
+  }
+  return out;
+}
+
+// Validate the authoritative thread before rewinding chat to before the target
+// user message without immediately starting a new turn.
+export function prepareMessageRewind(thread, command) {
+  if(thread?.id!==command.threadId || !Array.isArray(thread.turns))throw new Error('原对话历史尚未完整读取，未修改对话。');
+  if(thread.status?.type==='active' || thread.turns.some(turn=>turn.status==='inProgress'))throw new Error('原回合仍在运行，请先等待完成或中断后再从这里编辑。');
+  const latest=thread.turns.at(-1)?.id || null;
+  if(latest!==command.expectedLastTurnId)throw new Error('对话已经有新消息，请同步后重新操作。');
+  const index=thread.turns.findIndex(turn=>turn.id===command.editTurnId);
+  if(index<0)throw new Error('这条消息已改变，请同步后重新操作。');
+  const users=(thread.turns[index].items || []).filter(item=>item.type==='userMessage');
+  let userIndex=users.findIndex(item=>item.id===command.messageId);
+  if(userIndex<0) {
+    const matches=users.map((item,idx)=>userText(item)===command.originalText ? idx : -1).filter(idx=>idx>=0);
+    if(matches.length!==1)throw new Error('这条消息无法准确定位，请同步后重新操作。');
+    userIndex=matches[0];
+  }
+  if(userText(users[userIndex])!==command.originalText)throw new Error('原消息内容已改变，请同步后重新操作。');
+  const slice=users.slice(0,userIndex+1);
+  const restoredText=slice.map(userText).filter(Boolean).join('\n\n');
+  const restoredImages=slice.flatMap(restoredImagesFrom);
+  return {beforeTurnId:thread.turns[index].id,numTurns:thread.turns.length-index,restoredText,restoredImages};
+}

@@ -18,11 +18,11 @@ export class LiveConnection {
     Object.assign(this,{createStream,onEvent,onStatus,onReconnect,now,timeout});this.lastReceived=0;this.stream=null;this.status='idle';
   }
   setStatus(status){this.status=status;this.onStatus(status);}
-  connect(){
+  connect({skipInitialSnapshot=false}={}){
     if(this.blocked)return;
-    this.stream?.close(); const stream=this.createStream();this.stream=stream;this.lastReceived=this.now();
+    this.stream?.close(); const stream=this.createStream(skipInitialSnapshot);this.stream=stream;this.lastReceived=this.now();
     this.setStatus('connecting');
-    for(const type of ['snapshot','device','session','relay','catalog','projects','delivery','account_usage','historical_usage','health']) stream.addEventListener(type,event=>{
+    for(const type of ['snapshot','device','session','relay','catalog','projects','delivery','account_usage','historical_usage','health','privacy_mode']) stream.addEventListener(type,event=>{
       if(this.stream!==stream)return;this.lastReceived=this.now();this.onEvent(type,JSON.parse(event.data));
     });
     stream.addEventListener('heartbeat',()=>{if(this.stream===stream)this.lastReceived=this.now();});

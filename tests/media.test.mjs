@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {MediaReader,MEDIA_CHUNK_BYTES} from '../src/media-reader.mjs';
+import {MediaReader,MEDIA_CHUNK_BYTES,hasFastStartMoov} from '../src/media-reader.mjs';
 import {mediaRange} from '../src/media-http.mjs';
 import {authorizedMediaSource,mediaReferences,mediaDataUrl} from '../src/media.mjs';
 import {MediaCards} from '../public/media-cards.js';
@@ -126,4 +126,125 @@ test('closing or switching during a media load cannot reopen the old player',asy
   const loading=cards.activate(key,'play');await cards.activate(key,'close');release({size:1});await loading;
   assert.equal(cards.items.get(key).mode,null);
   const next=cards.activate(key,'play');session='b';release({size:1});await next;assert.equal(cards.items.get(key).loading,false);assert.equal(cards.items.get(key).mode,null);
+});
+
+test('Round 50: hasFastStartMoov detects moov box ordering before mdat',async t=>{
+  const directory=await mkdtemp(path.join(os.tmpdir(),'relay-moov-'));
+  t.after(async()=>{assert.equal(path.dirname(directory),os.tmpdir());await rm(directory,{recursive:true,force:true});});
+  const box=(type,payloadLen=8)=>{
+    const b=Buffer.alloc(8+payloadLen);
+    b.writeUInt32BE(b.length,0);
+    b.write(type,4,'latin1');
+    return b;
+  };
+  const fast=path.join(directory,'fast.mp4'),slow=path.join(directory,'slow.mp4');
+  await writeFile(fast,Buffer.concat([box('ftyp'),box('moov'),box('mdat',32)]));
+  await writeFile(slow,Buffer.concat([box('ftyp'),box('mdat',32),box('moov')]));
+  assert.equal(await hasFastStartMoov(fast),true);
+  assert.equal(await hasFastStartMoov(slow),false);
+});
+
+test('Round 50: MediaReader caches sm/lg WebP previews on disk and handles faststart bypass, transcode caching, and fallback',async t=>{
+  const directory=await mkdtemp(path.join(os.tmpdir(),'relay-media-disk-'));
+  const cacheDir=path.join(directory,'cache');
+  t.after(async()=>{assert.equal(path.dirname(directory),os.tmpdir());await rm(directory,{recursive:true,force:true});});
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7l0AAAAASUVORK5CYII=','base64');
+  const imgFile=path.join(directory,'pic.png');
+  await writeFile(imgFile,png);
+  const calls=[];
+  const fakePreview=variant=>Buffer.from(`RIFFxxxxWEBP-${variant}`);
+  const reader1=new MediaReader({
+    cacheDir,
+    thumbnail:async(_bytes,opts={})=>{calls.push(opts.variant || 'sm');return fakePreview(opts.variant || 'sm');},
+  });
+  const sm1=await reader1.readPreviewBytes({path:imgFile},directory,imgFile,{variant:'sm'});
+  const lg1=await reader1.readPreviewBytes({path:imgFile},directory,imgFile,{variant:'lg'});
+  assert.deepEqual(calls,['sm','lg']);
+  assert.equal(sm1.bytes.toString(),'RIFFxxxxWEBP-sm');
+  assert.equal(lg1.bytes.toString(),'RIFFxxxxWEBP-lg');
+  await new Promise(r=>setTimeout(r,30));
+
+  // Fresh reader instance hits disk cache with 0 thumbnail calls
+  let diskMissCalls=0;
+  const reader2=new MediaReader({
+    cacheDir,
+    thumbnail:async()=>{diskMissCalls++;return fakePreview('miss');},
+  });
+  const sm2=await reader2.readPreviewBytes({path:imgFile},directory,imgFile,{variant:'sm'});
+  const lg2=await reader2.readPreviewBytes({path:imgFile},directory,imgFile,{variant:'lg'});
+  assert.equal(diskMissCalls,0);
+  assert.equal(sm2.bytes.toString(),'RIFFxxxxWEBP-sm');
+  assert.equal(lg2.bytes.toString(),'RIFFxxxxWEBP-lg');
+
+  const box=(type,payloadLen=8)=>{const b=Buffer.alloc(8+payloadLen);b.writeUInt32BE(b.length,0);b.write(type,4,'latin1');return b;};
+  const fastMp4=path.join(directory,'fast.mp4');
+  const slowMp4=path.join(directory,'slow.mp4');
+  const brokenMp4=path.join(directory,'broken.mp4');
+  await writeFile(fastMp4,Buffer.concat([box('ftyp'),box('moov'),box('mdat',16)]));
+  await writeFile(slowMp4,Buffer.concat([box('ftyp'),box('mdat',16),box('moov')]));
+  await writeFile(brokenMp4,Buffer.concat([box('ftyp'),box('mdat',24),box('moov')]));
+
+  let transcodeCalls=0;
+  const vidReader=new MediaReader({
+    cacheDir,
+    videoStream:async(_in,out)=>{transcodeCalls++;await writeFile(out,Buffer.concat([box('ftyp'),box('moov'),box('mdat',8)]));},
+  });
+  const fastRes=await vidReader.prepareVideoStream({path:fastMp4},directory,fastMp4);
+  assert.equal(fastRes.transcoded,false);
+  assert.equal(transcodeCalls,0);
+
+  const slowRes1=await vidReader.prepareVideoStream({path:slowMp4},directory,slowMp4);
+  assert.equal(slowRes1.transcoded,true);
+  assert.equal(transcodeCalls,1);
+  const slowRes2=await vidReader.prepareVideoStream({path:slowMp4},directory,slowMp4);
+  assert.equal(slowRes2.transcoded,true);
+  assert.equal(transcodeCalls,1,'second request hits cached transcoded mp4');
+
+  const brokenReader=new MediaReader({
+    cacheDir,
+    videoStream:async()=>{throw new Error('ffmpeg boom');},
+  });
+  const fbRes=await brokenReader.prepareVideoStream({path:brokenMp4},directory,brokenMp4);
+  assert.equal(fbRes.transcoded,false);
+  assert.equal(fbRes.file,brokenMp4);
+});
+
+test('Round 50: MediaCards renders lazy video poster without eager src, streams on play, and toggles quality',async()=>{
+  const ref='D:/clip.mp4';
+  const cards=new MediaCards({
+    sessionId:()=> 's1',
+    path:r=>'/api/sessions/s1/media?ref='+encodeURIComponent(r),
+    request:async()=>({size:4096,mime:'video/mp4'}),
+    onChange:()=>{},
+  });
+  const idleHtml=cards.render(ref,'clip.mp4','video');
+  assert.match(idleHtml,/media-video-poster/);
+  assert.match(idleHtml,/data-video-poster=/);
+  assert.doesNotMatch(idleHtml,/<video|src=/);
+
+  const key=encodeURIComponent(JSON.stringify(['s1',ref]));
+  await cards.activate(key,'play');
+  const streamHtml=cards.render(ref,'clip.mp4','video');
+  assert.match(streamHtml,/<video[^>]+stream=1/);
+  assert.match(streamHtml,/data-video-quality="stream"/);
+  assert.match(streamHtml,/切换原画/);
+
+  await cards.activate(key,'quality');
+  const origHtml=cards.render(ref,'clip.mp4','video');
+  assert.match(origHtml,/data-video-quality="original"/);
+  assert.doesNotMatch(origHtml,/<video[^>]+stream=1/);
+  assert.match(origHtml,/切换流畅/);
+});
+
+test('video poster uses phrasing-content button (no div inside p/span) so HTML5 never splits data-media-key',()=>{
+  const cards=new MediaCards({
+    sessionId:()=> 's1',
+    path:r=>'/api/sessions/s1/media?ref='+encodeURIComponent(r),
+    request:async()=>({size:4096,mime:'video/mp4'}),
+    onChange:()=>{},
+  });
+  const html=cards.render('D:/movie.mp4','movie.mp4','video');
+  assert.doesNotMatch(html,/<div\b/i);
+  assert.match(html,/<button type="button" class="media-video-poster"[^>]+data-media-action="play"/);
+  assert.doesNotMatch(html,/<video|src=/);
 });

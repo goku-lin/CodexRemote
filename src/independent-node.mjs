@@ -29,7 +29,7 @@ export async function runIndependentNode(options){
     const stop=()=>{
       if(stopped)return;stopped=true;
       process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',stop);
-      process.stdin.removeListener('end',stop);service.stop();resolve();
+      process.stdin.removeListener('end',stop);process.stdin.pause();service.stop();resolve();
     };
     process.once('SIGINT',stop);process.once('SIGTERM',stop);
     process.stdin.resume();process.stdin.once('end',stop);

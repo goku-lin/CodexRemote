@@ -57,3 +57,17 @@ test('a broken delta never mutates the cached history and legacy servers remain 
   assert.equal(previous.events[0].text,'Original');
   assert.deepEqual(applyHistoryUpdate(previous,value),{events:value.events,keys:null,cursor:null});
 });
+
+test('reusing a manifest cacheKey after events grow never returns mismatched keys', () => {
+  const sync = new HistorySync();
+  const initial = history([event('one', 'First')]);
+  const first = sync.response(initial, '5', null, 's:v1:5:summary');
+  assert.equal(first.historySync.keys.length, 1);
+  assert.deepEqual(applyHistoryUpdate({}, first).events, initial.events);
+  const grown = history([event('one', 'First'), event('two', 'Second')]);
+  const second = sync.response(grown, '5', null, 's:v1:5:summary');
+  assert.equal(second.historySync.keys.length, 2);
+  assert.equal(second.events.length, 2);
+  assert.deepEqual(applyHistoryUpdate({}, second).events, grown.events);
+  assert.notEqual(second.historySync.cursor, first.historySync.cursor);
+});

@@ -22,18 +22,35 @@ export function htmlLinkMatches(text=''){
     }
     ref=ref.trim();if(isLocalPreview(ref))links.push({start,end,label:match[1],ref,interactive:false});
   }
-  for(const match of text.matchAll(/visualize(\{[^\n]*?\})/g)){
-    try{const {path:ref}=JSON.parse(match[1]);if(isLocalHtml(ref))links.push({start:match.index,end:match.index+match[0].length,label:'查看交互预览',ref,interactive:true});}catch{}
+  for(const match of text.matchAll(/visualize(\{[^]{1,4096}?\})/g)){
+    try{
+      const parsed=JSON.parse(match[1]);
+      const ref=parsed?.path;
+      const title=typeof parsed?.title==='string' ? parsed.title.trim().slice(0,180) : '';
+      const mode=parsed?.mode==='wide' ? 'wide' : 'regular';
+      if(isLocalHtml(ref))links.push({start:match.index,end:match.index+match[0].length,label:title || '查看交互预览',title,mode,ref,interactive:true,visualize:true});
+    }catch{}
   }
   return links.sort((a,b)=>a.start-b.start).filter((link,index,all)=>!index || link.start>=all[index-1].end);
 }
 export function htmlReferences(text=''){
   return htmlLinkMatches(text).map(link=>link.ref);
 }
-export function htmlPreviewUrl(sessionId,ref,{interactive=false}={}){
+export function htmlPreviewUrl(sessionId,ref,{interactive=false,visualize=false,embed=false,theme='',vizId='',title=''}={}){
   if(!sessionId || !isLocalPreview(ref))return null;
   const token=btoa(encodeURIComponent(ref)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   const filename=ref.split(/[?#]/)[0].replace(/\.(md|markdown|txt):\d+$/i,'.$1').split(/[\\/]/).at(-1);
   const fragment=ref.includes('#') ? '#'+ref.split('#').slice(1).join('#') : '';
-  return `/api/sessions/${encodeURIComponent(sessionId)}/preview/${token}/${encodeURIComponent(filename)}${interactive ? '?interactive=1' : ''}${fragment}`;
+  let query='';
+  if(visualize){
+    const params=new URLSearchParams({visualize:'1'});
+    if(embed)params.set('embed','1');
+    if(theme==='light' || theme==='dark')params.set('theme',theme);
+    if(vizId)params.set('vizId',vizId);
+    if(title)params.set('title',title);
+    query='?'+params.toString();
+  }else if(interactive){
+    query='?interactive=1';
+  }
+  return `/api/sessions/${encodeURIComponent(sessionId)}/preview/${token}/${encodeURIComponent(filename)}${query}${fragment}`;
 }

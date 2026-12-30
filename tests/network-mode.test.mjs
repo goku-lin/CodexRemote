@@ -29,10 +29,14 @@ test('LAN opens only after firewall preparation and stays open until disabled',a
 });
 test('failed or declined firewall preparation never starts a LAN socket',async t=>{
   const {access,servers}=fixture(t,{prepare:async()=>{throw new Error('declined');}});
-  await assert.rejects(access.set(true),/管理员授权/);assert.equal(servers.length,0);assert.equal(access.status().lanEnabled,false);
-  for(const address of ['0.0.0.0','8.8.8.8','192.168.1.999','127.0.0.1']){
-    access.prepare=async()=>[address];await assert.rejects(access.set(true));assert.equal(servers.length,0);
+  assert.match((await access.set(true)).lanError,/管理员授权/);assert.equal(servers.length,0);assert.equal(access.status().lanEnabled,false);
+  for(const address of ['0.0.0.0','8.8.8.8','192.168.1.999','127.0.0.1','100.63.0.1','100.128.0.1']){
+    access.prepare=async()=>[address];assert.equal((await access.set(true)).lanEnabled,false);assert.equal(servers.length,0);
   }
+  access.prepare=async()=>['192.168.1.10','100.64.0.10'];
+  const tsStatus=await access.set(true);
+  assert.equal(tsStatus.lanEnabled,true);
+  assert.deepEqual(tsStatus.urls,['http://192.168.1.10:4317/','http://100.64.0.10:4317/']);
 });
 test('LAN shuts down when its private interface or firewall disappears',async t=>{
   let addresses=['192.168.1.10'];const {access,servers}=fixture(t,{inspect:async()=>addresses});
@@ -43,6 +47,20 @@ test('LAN shuts down when its private interface or firewall disappears',async t=
 test('simultaneous local requests cannot start competing LAN listeners',async t=>{
   let finish;const {access,servers}=fixture(t,{prepare:()=>new Promise(resolve=>finish=resolve)});
   const pending=access.set(true);await assert.rejects(access.set(true),/正在处理中/);finish(['192.168.1.10']);await pending;assert.equal(servers.length,1);
+});
+
+test('saved LAN access restores without elevation, waits for a private interface, and honors a manual off',async t=>{
+  let addresses=[];const saved=[];
+  const {access,servers}=fixture(t,{prepare:async()=>assert.fail('automatic restoration must never configure firewall rules'),
+    inspect:async()=>addresses,saveEnabled:value=>saved.push(value)});
+  await access.restore();
+  assert.equal(access.status().lanAutoStart,true);assert.equal(access.status().lanEnabled,false);
+  assert.deepEqual(saved,[]);
+  addresses=['192.168.1.10'];await access.refresh();assert.equal(access.status().lanEnabled,true);
+  addresses=['192.168.1.11'];await access.refresh();assert.ok(servers[0].closed);
+  assert.deepEqual(access.status().urls,['http://192.168.1.11:4317/']);
+  await access.set(false);await access.refresh();
+  assert.deepEqual(saved,[false]);assert.equal(access.status().lanAutoStart,false);assert.equal(access.status().lanEnabled,false);
 });
 test('Windows helper creates private-only rules without opening public networks',{skip:process.platform!=='win32'},async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'relay-lan-rule-'));
@@ -65,6 +83,6 @@ $global:created | ConvertTo-Json -Compress
   const {stdout}=await promisify(execFile)('powershell.exe',['-NoProfile','-NonInteractive','-File',wrapper,helper,process.execPath],{windowsHide:true,timeout:10000});
   const rules=JSON.parse(stdout.replace(/^\ufeff/,''));assert.equal(rules.length,2);
   assert.deepEqual(rules[0].profile,['Public','Domain']);assert.equal(rules[0].action,'Block');
-  assert.equal(rules[1].profile,'Private');assert.equal(rules[1].remote,'LocalSubnet');assert.equal(rules[1].action,'Allow');
+  assert.equal(rules[1].profile,'Private');assert.deepEqual(rules[1].remote,['LocalSubnet','100.64.0.0/10']);assert.equal(rules[1].action,'Allow');
   for(const rule of rules){assert.equal(rule.port,4317);assert.equal(rule.program,process.execPath);}
 });

@@ -13,8 +13,8 @@ export function recentHistorySessions(sessions,{activeId,deviceId,visited=[],lim
 
 // Preload text history only. No rendering, media resolution or read-state writes.
 export class HistoryPreloader {
-  constructor({storage,getState,isCached,load,now=Date.now,delay=350,retryMs=15000}) {
-    Object.assign(this,{storage,getState,isCached,load,now,delay,retryMs});
+  constructor({storage,getState,isCached,load,now=Date.now,delay=350,retryMs=15000,yieldMs=0}) {
+    Object.assign(this,{storage,getState,isCached,load,now,delay,retryMs,yieldMs});
     this.visited=[];this.attempts=new Map();this.timer=null;this.running=false;this.again=false;
     try{const saved=JSON.parse(storage?.getItem('codex-relay-recent-conversations') || '[]');if(Array.isArray(saved))this.visited=saved.filter(id=>typeof id==='string').slice(0,40);}catch{}
   }
@@ -42,16 +42,19 @@ export class HistoryPreloader {
     if(this.running || this.getState().paused)return;
     this.running=true;this.again=false;
     try {
+      let loadedAny=false;
       for(const candidate of this.candidates()) {
         // A foreground switch, disconnection or hidden page takes precedence.
         const state=this.getState();if(state.paused)break;
         const session=this.candidates().find(item=>item.id===candidate.id);
         if(!session || session.id===state.activeId || this.isCached(session))continue;
+        if(loadedAny && this.yieldMs>0)await new Promise(resolve=>setTimeout(resolve,this.yieldMs));
         const stamp=JSON.stringify([session.historyLoaded,session.historyVersion,session.historyRequested,state.historyTurns]);
         const previous=this.attempts.get(session.id);
         if(previous?.stamp===stamp && this.now()-previous.at<this.retryMs)continue;
         this.attempts.delete(session.id);this.attempts.set(session.id,{stamp,at:this.now()});
         while(this.attempts.size>40)this.attempts.delete(this.attempts.keys().next().value);
+        loadedAny=true;
         try{await this.load(session);}catch{/* Retry on a later activity event. */}
       }
     } finally {

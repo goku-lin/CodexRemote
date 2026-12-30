@@ -1,11 +1,58 @@
 import {requestId} from './reliability.js';
 import {LocalImages} from './local-images.js';
 
+export const UPLOAD_COMPRESS_MAX_DIM = 2048;
+export const UPLOAD_COMPRESS_MIN_BYTES = 1.2 * 1024 * 1024;
+
+export function computeUploadImageDimensions(width, height, maxDim = UPLOAD_COMPRESS_MAX_DIM) {
+  const w = Number(width), h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return { width: 0, height: 0, resized: false };
+  const limit = Math.max(1, Number(maxDim) || UPLOAD_COMPRESS_MAX_DIM);
+  const longest = Math.max(w, h);
+  if (longest <= limit) return { width: Math.round(w), height: Math.round(h), resized: false };
+  const scale = limit / longest;
+  return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)), resized: true };
+}
+
+export function shouldOptimizeUploadImage(file, width, height, { maxDim = UPLOAD_COMPRESS_MAX_DIM, minBytes = UPLOAD_COMPRESS_MIN_BYTES } = {}) {
+  const type = String(file?.type || '').toLowerCase();
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(type)) return false;
+  const w = Number(width), h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return false;
+  return (Number(file?.size) || 0) > minBytes || w > maxDim || h > maxDim;
+}
+
 const newUploadId=()=>{const id=requestId();return `${id.slice(0,8)}-${id.slice(8,12)}-${id.slice(12,16)}-${id.slice(16,20)}-${id.slice(20)}`;};
 const readImage=async file=>{
   const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('图片读取失败，请重新选择。'));reader.readAsDataURL(file);});
   const preview=new Image();preview.src=dataUrl;
-  try{await preview.decode();}catch{throw new Error('这张图片无法在本机读取，请重新选择有效的图片。');}
+  let width=0,height=0;
+  try{
+    await preview.decode();
+    width=preview.naturalWidth || 0;
+    height=preview.naturalHeight || 0;
+    if(shouldOptimizeUploadImage(file,width,height) && typeof document!=='undefined'){
+      const dims=computeUploadImageDimensions(width,height);
+      const canvas=document.createElement('canvas');
+      canvas.width=dims.width;canvas.height=dims.height;
+      const ctx=canvas.getContext?.('2d');
+      if(ctx){
+        ctx.drawImage(preview,0,0,dims.width,dims.height);
+        let best=dataUrl;
+        try{
+          const webp=canvas.toDataURL('image/webp',0.85);
+          if(webp.startsWith('data:image/webp;') && webp.length<best.length)best=webp;
+        }catch{/* fallback below */}
+        if(file.type==='image/jpeg'){
+          try{
+            const jpeg=canvas.toDataURL('image/jpeg',0.86);
+            if(jpeg.startsWith('data:image/jpeg;') && jpeg.length<best.length)best=jpeg;
+          }catch{/* keep best */}
+        }
+        return best;
+      }
+    }
+  }catch{throw new Error('这张图片无法在本机读取，请重新选择有效的图片。');}
   finally{preview.src='';}
   return dataUrl;
 };

@@ -46,10 +46,15 @@ export class BackgroundNotifications{
     const timer=setTimeout(()=>this.enqueue(row,{title:'Codex · 后台提醒测试',body:'收到这条通知，说明测试提醒已送达。',tag:'codex-push-test',kind:'test'}),this.testDelay);timer.unref?.();
     return {scheduled:true,afterSeconds:Math.round(this.testDelay/1000)};
   }
-  observe(sessions,{baseline=false}={}){
+  observe(sessions,{baseline=false,multiDevice=false,deviceNameFor=null}={}){
     const notices=this.tracker.observe(sessions,{baseline:baseline||!this.primed});this.primed=true;
     if(!notices.length)return;this.prune();
-    for(const notice of notices){if(!labels[notice.kind])continue;for(const row of this.data.subscriptions)this.enqueue(row,{title:'Codex · '+labels[notice.kind],body:'点击查看对应对话。',tag:'codex-task-'+notice.sessionId,sessionId:notice.sessionId,kind:notice.kind});}
+    for(const notice of notices){
+      if(!labels[notice.kind])continue;
+      const rawName=multiDevice&&typeof deviceNameFor==='function'?String(deviceNameFor(notice.deviceId)||'').trim():'';
+      const prefix=rawName?`[${rawName}] `:'';
+      for(const row of this.data.subscriptions)this.enqueue(row,{title:`${prefix}Codex · ${labels[notice.kind]}`,body:'点击查看对应对话。',tag:'codex-task-'+notice.sessionId,sessionId:notice.sessionId,kind:notice.kind});
+    }
   }
   enqueue(row,payload,attempt=0){if(!this.active(row))return;if(this.queue.length>=200)this.queue.shift();this.queue.push({row,payload,attempt});this.pump();}
   pump(){

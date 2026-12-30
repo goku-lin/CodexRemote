@@ -130,11 +130,18 @@ prove the requested implementation is correct.
 
 ## Web task panel and shared background runner
 
-Open **外部子代理** in the existing Relay sidebar, or `/agent-tasks.html` on
-the same Relay address. The page uses the existing origin checks and browser
-pairing. It lists CC tasks on that computer, including tasks launched from
-other local Codex conversations through the shared runner. It does not mirror
-the CC desktop UI or create a native Codex sidebar agent.
+Open **执行器任务** for all runs on this computer, or open the link under a
+project for its runs. **新建远程任务** also lets you choose DeepSeek Harness or
+Antigravity and carries the selected project into the task form. The server
+uses the project's working directory and applies the existing browser pairing.
+
+The panel supports Claude Code, configured DeepSeek Harness models, and
+Antigravity CLI. Register Antigravity with `execution: "antigravity-cli"`
+and an `agy` command or absolute executable path. Use the model ID `default`
+to inherit the CLI's configured model. Sign in to the CLI on the execution
+computer. Antigravity runs in plan mode and streams response text and tool
+activity. DeepSeek Harness reports task state and its final text. Their panel
+history contains tasks started here. Claude Code continues to support resume.
 
 The panel shows the actual model selection, task text, source Codex thread ID
 when supplied, native CC session ID, elapsed time, worker heartbeat, last model

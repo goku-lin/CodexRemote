@@ -10,8 +10,8 @@ const statuses={active:'进行中的目标',paused:'已暂停的目标',blocked:
 // Only the open conversation is observed. Native totals are sampled rather than
 // extrapolated: a goal can pause or stop while the browser is disconnected.
 export class GoalStrip {
-  constructor({api,session,open,onData=()=>{},enabled=()=>true}){
-    Object.assign(this,{api,session,onData,enabled});this.loading=new Set();this.nextRead=0;this.revision=0;
+  constructor({api,session,open,onData=()=>{},enabled=()=>true,initialDelayMs=0}){
+    Object.assign(this,{api,session,onData,enabled,initialDelayMs});this.loading=new Set();this.nextRead=0;this.revision=0;
     this.$=id=>document.getElementById(id);
     this.$('goalStripManage').onclick=open;
     document.addEventListener('visibilitychange',()=>this.render());
@@ -20,7 +20,7 @@ export class GoalStrip {
   available(){return !document.hidden&&globalThis.navigator?.onLine!==false&&this.enabled();}
   render(){
     const session=this.session(),id=session?.threadId?session.id:null;
-    if(this.id!==id){this.id=id;this.data=null;this.nextRead=0;this.revision++;this.$('goalStrip').open=false;this.paint();}
+    if(this.id!==id){this.id=id;this.data=null;this.nextRead=this.initialDelayMs>0?Date.now()+this.initialDelayMs:0;this.revision++;this.$('goalStrip').open=false;this.paint();}
     if(!id||!this.available()){clearTimeout(this.timer);return;}
     if(Date.now()>=this.nextRead)void this.refresh();
     else this.schedule();

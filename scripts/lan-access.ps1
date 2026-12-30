@@ -21,12 +21,12 @@ if ($Configure) {
     # Explicit blocks take precedence over unrelated broad Node allow rules.
     Get-NetFirewallRule -Name $allow,$block -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     New-NetFirewallRule -Name $block -DisplayName 'Codex Remote - block non-private LAN' -Direction Inbound -Action Block -Profile Public,Domain -Program $Program -Protocol TCP -LocalPort $Port | Out-Null
-    New-NetFirewallRule -Name $allow -DisplayName 'Codex Remote - private LAN' -Direction Inbound -Action Allow -Profile Private -Program $Program -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet | Out-Null
+    New-NetFirewallRule -Name $allow -DisplayName 'Codex Remote - private LAN' -Direction Inbound -Action Allow -Profile Private -Program $Program -Protocol TCP -LocalPort $Port -RemoteAddress @('LocalSubnet','100.64.0.0/10') | Out-Null
 }
 if (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count) { throw 'Windows Firewall must be enabled' }
 $allowRule=Get-NetFirewallRule -Name $allow
 $blockRule=Get-NetFirewallRule -Name $block
 if ($allowRule.Enabled -ne 'True' -or $allowRule.Action -ne 'Allow' -or [string]$allowRule.Profile -ne 'Private' -or $blockRule.Enabled -ne 'True' -or $blockRule.Action -ne 'Block' -or [string]$blockRule.Profile -notmatch 'Public' -or [string]$blockRule.Profile -notmatch 'Domain') { throw 'Private LAN firewall rules are not active' }
-$addresses=@(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Private' } | ForEach-Object { Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue } | Where-Object { $_.AddressState -eq 'Preferred' -and $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)' } | Select-Object -ExpandProperty IPAddress -Unique)
+$addresses=@(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Private' } | ForEach-Object { Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue } | Where-Object { $_.AddressState -eq 'Preferred' -and $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)' } | Select-Object -ExpandProperty IPAddress -Unique)
 if (-not $addresses.Count) { throw 'No private LAN interface' }
 if (-not $Elevated) { @{addresses=$addresses} | ConvertTo-Json -Compress }

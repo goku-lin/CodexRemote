@@ -24,10 +24,33 @@ test('CC panel preserves browser auth, deduplicates dispatch, serves confined st
       emit({type:'result',subtype:'success',is_error:false,session_id:'${session}',result:'done'});
     });
   `);
-  await fs.writeFile(config, JSON.stringify({ providers: { cc: { execution: 'claude-cli', command: process.execPath, args: [script], timeoutMs: 15000, models: { 'cc-deepseek-flash': { id: 'mock-model' } } } } }));
+  const dsh=path.join(root,'dsh.cjs'),agy=path.join(root,'agy.cjs');
+  await fs.writeFile(dsh,String.raw`
+    const assert=require('node:assert/strict');
+    assert.equal(process.env.DSH_PERMISSION_MODE,'read-only');
+    let input='';process.stdin.setEncoding('utf8').on('data',text=>input+=text).on('end',()=>{
+      if(input==='HANG'){setInterval(()=>{},1000);return;}
+      process.stdout.write('DSH: '+input);
+    });
+  `);
+  await fs.writeFile(agy,String.raw`
+    const assert=require('node:assert/strict');
+    assert.ok(process.argv.includes('plan'));assert.ok(process.argv.includes('stream-json'));
+    const emit=event=>console.log(JSON.stringify(event));
+    let input='';process.stdin.setEncoding('utf8').on('data',text=>input+=text).on('end',()=>{
+      const prompt=JSON.parse(input).message.content;
+      emit({event:'init',init:{model:'mock-agy'}});
+      emit({event:'step_update',step_update:{step_type:'tool',state:'ACTIVE',step_index:1,tool_name:'read_file'}});
+      emit({event:'step_update',step_update:{step_type:'agent_response',state:'ACTIVE',text_delta:'规划进行中'}});
+      setTimeout(()=>emit({event:'result',result:{status:'SUCCESS',response:'AGY: '+prompt}}),2000);
+    });
+  `);
+  const executor=(execution,entry,alias,id)=>({execution,command:process.execPath,args:[entry],timeoutMs:15000,models:{[alias]:{id}}});
+  await fs.writeFile(config,JSON.stringify({providers:{cc:executor('claude-cli',script,'cc-deepseek-flash','mock-model'),
+    dsh:executor('dsh-cli',dsh,'dsh-fixture','mock-dsh'),agy:executor('antigravity-cli',agy,'agy-fixture','default')}}));
   await fs.writeFile(path.join(root, 'network.json'), JSON.stringify({ externalOrigin: 'https://cc-panel.test-tail.ts.net' }));
   const reservation = createServer(); await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve)); const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));
-  const child = spawn(process.execPath, ['server.mjs'], { cwd: new URL('..', import.meta.url), windowsHide: true, env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), CODEX_RELAY_DATA_DIR: root, CODEX_RELAY_TOKEN: 'test-cc-panel', CODEX_RELAY_NO_EMBEDDED: '1', MODEL_DELEGATE_CONFIG: config } });
+  const child = spawn(process.execPath, ['server.mjs'], { cwd: new URL('..', import.meta.url), windowsHide: true, env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), CODEX_WORKSPACE:cwd, CODEX_RELAY_DATA_DIR: root, CODEX_RELAY_TOKEN: 'test-cc-panel', CODEX_RELAY_NO_EMBEDDED: '1', MODEL_DELEGATE_CONFIG: config } });
   t.after(async () => { const closed = new Promise(resolve => child.once('exit', resolve)); child.kill(); await closed; assert.equal(path.dirname(root), os.tmpdir()); await fs.rm(root, { recursive: true, force: true }); });
   await new Promise((resolve, reject) => { child.once('error', reject); child.stdout.on('data', chunk => { if (String(chunk).includes('listening')) resolve(); }); });
   const base = `http://127.0.0.1:${port}`;
@@ -50,7 +73,13 @@ test('CC panel preserves browser auth, deduplicates dispatch, serves confined st
   assert.equal(duplicate.json.duplicate, true);
   async function untilState(id, state) {
     const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) { const response = await send('/api/agent-tasks/' + id, { headers: paired }); if (response.json?.status.state === state) return response.json; await new Promise(resolve => setTimeout(resolve, 100)); }
+    while (Date.now() < deadline) {
+      const response=await send('/api/agent-tasks/'+id,{headers:paired});
+      assert.equal(response.status,200,response.json?.error);
+      if(response.json.status.state===state)return response.json;
+      if(!response.json.status.active)assert.fail(`Expected ${state}, got ${response.json.status.state}: ${response.json.status.error || ''}`);
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
     throw new Error('Test worker did not reach ' + state);
   }
   const done = await untilState(id, 'completed'), file = done.files.find(file => file.name === 'test.svg');
@@ -70,4 +99,28 @@ test('CC panel preserves browser auth, deduplicates dispatch, serves confined st
   assert.equal((await send(`/api/agent-tasks/${hang}/stop`, { headers: paired, body: {} })).json.run.stopRequested, true);
   await untilState(hang, 'cancelled');
   assert.equal((await send(`/api/agent-tasks/${id}`, { headers: paired })).json.status.state, 'completed', 'stopping one job leaves another unchanged');
+
+  const projectId='device-default', endpoint='/api/agent-tasks?project='+projectId;
+  const panel=(await send(endpoint,{headers:paired})).json;
+  assert.equal(panel.project.cwd,cwd);
+  assert.deepEqual(panel.runs,[]);
+  assert.deepEqual(panel.models.find(model=>model.execution==='antigravity-cli').modes,['review']);
+  const external={projectId,cwd:root,task:'查看项目'};
+  for(const [model,kind,answer] of [['dsh-fixture','dsh-cli','DSH'],['agy-fixture','antigravity-cli','AGY']]){
+    const requestId=randomUUID();
+    const response=await send('/api/agent-tasks',{headers:paired,body:{...external,model,requestId}});
+    assert.equal(response.status,202);
+    if(kind==='antigravity-cli')assert.equal((await untilState(requestId,'responding')).status.preview,'规划进行中');
+    const result=await untilState(requestId,'completed');
+    assert.equal(result.status.execution,kind);assert.equal(result.status.cwd,cwd);assert.equal(result.status.projectId,projectId);
+    assert.equal(result.events.find(event=>event.kind==='result').text,`${answer}: ${external.task}`);
+  }
+  assert.equal((await send(endpoint,{headers:paired})).json.runs.length,2);
+  assert.equal((await send('/api/agent-tasks',{headers:paired,body:{...external,model:'agy-fixture',mode:'implement',requestId:randomUUID()}})).status,400);
+  assert.equal((await send('/api/agent-tasks',{headers:paired,body:{...external,projectId:'missing',model:'dsh-fixture',requestId:randomUUID()}})).status,404);
+  const stoppedDsh=randomUUID();
+  await send('/api/agent-tasks',{headers:paired,body:{...external,model:'dsh-fixture',requestId:stoppedDsh,task:'HANG'}});
+  await untilState(stoppedDsh,'connecting');
+  await send(`/api/agent-tasks/${stoppedDsh}/stop`,{headers:paired,body:{}});
+  await untilState(stoppedDsh,'cancelled');
 });

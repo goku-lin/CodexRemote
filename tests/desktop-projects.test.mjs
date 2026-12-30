@@ -21,3 +21,19 @@ test('projectless, remote-host and deleted assignments are never guessed from di
   const threads=['none','remote','deleted'].map(id=>({id,cwd:'E:\\Game'}));
   assert.deepEqual(attachDesktopProjects(threads,state),threads);
 });
+
+test('duplicate multi-root Desktop projects share an identity while namesakes in other directories stay separate',()=>{
+  const game={id:'game',name:'Game',rootPaths:['E:\\Game','E:\\Art']};
+  const gameCopy={...game,id:'game-copy'};
+  const separate={id:'separate',name:'Game',rootPaths:['F:\\Game']};
+  const state={'local-projects':{game,gameCopy,separate},'thread-project-assignments':{
+    current:{projectKind:'local',projectId:gameCopy.id},old:{projectKind:'local',projectId:game.id}
+  }};
+  const threads=[{id:'current',cwd:'E:/Game'},{id:'old',cwd:'D:/Game'},{id:'new',cwd:'E:/Art'},{id:'other',cwd:'F:/Game'}];
+  const result=attachDesktopProjects(threads,state);
+  assert.deepEqual(result[0].relayProject,{id:'game',name:'Game',cwd:'E:\\Game',aliases:['game-copy']});
+  assert.deepEqual(result[1].relayProject,result[0].relayProject);
+  assert.deepEqual(result[2].relayProject,result[0].relayProject);
+  assert.equal(result[3].relayProject.id,'separate');
+  assert.equal(result[1].cwd,'D:/Game');
+});

@@ -20,8 +20,19 @@ function syncNode(current, next) {
   }
   const signature = key(next) ? next.outerHTML : null;
   if (signature && renderedNodes.get(current) === signature) return;
-  // The browser owns disclosure state. It must survive content updates.
-  const userAttribute = name => current.tagName === 'DETAILS' && name === 'open';
+  // The browser owns disclosure state and live visualization frame sizing/reload state.
+  const stripReloadToken = url => String(url || '').replace(/([?&])_r=\d+&?/, (_, sep) => (sep === '?' ? '?' : '')).replace(/[?&]$/, '');
+  const isVizFrame = current.tagName === 'IFRAME' && current.classList?.contains('codex-viz-frame');
+  const isVizCard = Boolean(current.classList?.contains('codex-viz-card'));
+  const userAttribute = name => {
+    if (current.tagName === 'DETAILS' && name === 'open') return true;
+    if (isVizCard && name === 'class') return true;
+    if (isVizFrame) {
+      if (name === 'style' || name === 'scrolling') return true;
+      if (name === 'src' && stripReloadToken(current.getAttribute('src')) === stripReloadToken(next.getAttribute('src'))) return true;
+    }
+    return false;
+  };
   for (const attribute of [...current.attributes]) {
     if (!userAttribute(attribute.name) && !next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
   }

@@ -60,6 +60,7 @@ test('Fast is independent of effort, forwards the catalog tier, and explicitly r
   const own=effectiveSettings(catalog,{},selected);
   assert.equal(own.fast,true);assert.equal(own.effort,'max');
   assert.equal(composerModelLabel(own),'GPT-6.1 Sol Max');
+  assert.equal(composerModelLabel({model:{displayName:'GPT-6.3-Astra'},effort:'persistent'}),'GPT-6.3 Astra Persistent');
   const desktop=effectiveSettings(catalog,{executionOwner:'desktop',nativeServiceTier:'default'},selected);
   assert.equal(desktop.fastReadOnly,true);assert.equal(desktop.fast,false);
 });

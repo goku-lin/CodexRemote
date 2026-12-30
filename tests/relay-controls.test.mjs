@@ -28,8 +28,10 @@ test('verified file URLs remain readable after Runner media registration is lost
 
 test('model and effort selection propagates, permissions respect device requirements', () => {
   const selected = validateOptions({model:'fixture',effort:'max',permission:'workspace-write'}, catalog);
-  assert.deepEqual(threadOptions(selected), {model:'fixture',config:{model_reasoning_effort:'max'},approvalPolicy:'on-request',sandbox:'workspace-write'});
-  assert.deepEqual(turnOptions({...selected,cwd:'C:/project'}), {model:'fixture',effort:'max',cwd:'C:/project',approvalPolicy:'on-request',sandboxPolicy:{type:'workspaceWrite',networkAccess:false,writableRoots:['C:/project']}});
+  assert.deepEqual(threadOptions(selected), {model:'fixture',config:{model_reasoning_effort:'max'},approvalPolicy:'on-request',approvalsReviewer:'auto_review',sandbox:'workspace-write'});
+  assert.deepEqual(turnOptions({...selected,cwd:'C:/project'}), {model:'fixture',effort:'max',cwd:'C:/project',approvalPolicy:'on-request',approvalsReviewer:'auto_review',sandboxPolicy:{type:'workspaceWrite',networkAccess:false,writableRoots:['C:/project']}});
+  assert.equal(threadOptions({permission:'read-only'}).approvalsReviewer,'user');
+  assert.equal(threadOptions({permission:'danger-full-access'}).approvalsReviewer,'user');
   assert.deepEqual(turnOptions({}), {});
   assert.throws(()=>validateOptions({model:'invented'},catalog));
   assert.throws(()=>validateOptions({model:'fixture',effort:'invented'},catalog));
@@ -106,7 +108,19 @@ test('hidden projects stop loading, uploads reach the runner, and media is scope
   await request(runner,{type:'thread_list',threads});
   const projects=(await json('/api/projects')).projects;
   const old=projects.find(project=>project.cwd==='C:/old');
-  await request('/api/projects',{hiddenProjects:[old.id]},'PATCH');
+  const activeProject=projects.find(project=>project.cwd==='C:/active');
+  const projectOrder=[old.id,activeProject.id];
+  const sorted=await request('/api/projects',{deviceId:'local',projectOrder},'PATCH');
+  assert.equal(sorted.status,200);
+  assert.deepEqual((await sorted.json()).projectOrder,projectOrder);
+  assert.deepEqual((await json('/api/projects?device=local')).projectOrder,projectOrder);
+  assert.deepEqual((await json('/api/bootstrap')).devices.find(device=>device.id==='local').projectOrder,projectOrder);
+  assert.deepEqual(JSON.parse(await readFile(path.join(tempDir,'preferences.json'),'utf8')).projectOrders.local,projectOrder);
+  const changed=await request('/api/projects',{deviceId:'local',visibilityChanges:[{id:old.id,hidden:true}]},'PATCH');
+  assert.equal(changed.status,200);
+  const settings=await changed.json();
+  assert.equal(settings.sessions.length,1);
+  assert.deepEqual(settings.projectOrder,projectOrder);
   await waitFor(()=>commands.some(command=>command.type==='projectSubscriptions'&&command.hiddenCwds.includes('C:/old')));
   assert.equal((await json('/api/sessions')).sessions.length,1);
   assert.deepEqual(JSON.parse(await readFile(path.join(tempDir,'preferences.json'),'utf8')).hiddenProjects,[old.id]);
@@ -114,7 +128,6 @@ test('hidden projects stop loading, uploads reach the runner, and media is scope
   threads[1].updatedAt=3;await request(runner,{type:'thread_list',threads});await new Promise(resolve=>setTimeout(resolve,40));
   assert.equal(commands.slice(checkpoint).some(command=>command.type==='readThread'&&command.threadId==='b'),false);
   const session=(await json('/api/sessions')).sessions[0];
-  const activeProject=projects.find(project=>project.cwd==='C:/active');
   const created=await request('/api/sessions',{executionMode:'runner',title:'Project selection',prompt:'Check',deviceId:'local',projectId:activeProject.id,cwd:'C:/old'});
   assert.equal(created.status,201);assert.equal((await created.json()).session.cwd,'C:/active');
   await waitFor(()=>commands.some(command=>command.type==='startThread'&&command.cwd==='C:/active'));

@@ -1,5 +1,6 @@
 // Read-only model smoke check of the actual portable Windows package.
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -15,7 +16,7 @@ process.env.CODEX_RELAY_NO_DESKTOP_SHORTCUT='1';
 const candidate=process.env.CODEX_RELAY_RELEASE_CHECK_MANIFEST;
 const manifest=candidate ? JSON.parse(await fs.readFile(candidate,'utf8')) : null;
 if(manifest && (!/^[a-f0-9]{20}$/.test(manifest.version)||!validReleaseFilename(manifest.filename)))throw new Error('candidate manifest invalid');
-const release=manifest ? {...manifest,path:path.join(releaseDirectory(root,process.env.CODEX_RELAY_RELEASE_CHECK_DATA_DIR),manifest.filename)} : await readRelease(root,process.env.CODEX_RELAY_RELEASE_CHECK_DATA_DIR),directory=await fs.mkdtemp(path.join(root,'.relay-data','package-check-'));
+const release=manifest ? {...manifest,path:path.join(releaseDirectory(root,process.env.CODEX_RELAY_RELEASE_CHECK_DATA_DIR),manifest.filename)} : await readRelease(root,process.env.CODEX_RELAY_RELEASE_CHECK_DATA_DIR),directory=await fs.mkdtemp(path.join(os.tmpdir(),'codex-package-check-'));
 try{
   const bytes=await fs.readFile(release.path);
   if(crypto.createHash('sha256').update(bytes).digest('hex')!==release.sha256)throw new Error('release hash mismatch');
@@ -58,6 +59,10 @@ try{
   console.log('管理应用的便携 WPF 窗口加载及原生 EXE 编译通过；未更改桌面快捷方式。');
   await fs.access(path.join(versionDirectory,'runtime','LICENSE.txt'));
   const runtime=await exec(node,['--version'],{windowsHide:true});console.log('独立运行环境：'+runtime.stdout.trim());
+  for(const mod of ['launcher-manager.mjs','connector-client.mjs','hub-link.mjs','portable-integration.mjs','install-manager-package.mjs','portable-start.mjs','native-desktop-runtime.mjs','native-package-launch.mjs']){
+    await exec(node,['--input-type=module','-e','import '+JSON.stringify(new URL('file:///'+path.join(app,mod).replaceAll('\\','/')).href)],{windowsHide:true,timeout:20_000,cwd:directory});
+  }
+  console.log('隔离临时目录中所有独立便携模块导入通过（零 node_modules 依赖）。');
   const peer=await exec(node,[path.join(app,'connector-runtime.cjs'),'--self-check'],{windowsHide:true,timeout:20_000});
   if(!peer.stdout.includes('RTC runtime ready'))throw new Error('portable RTC runtime failed');
   await fs.access(path.join(app,'dependency-notices.txt'));
@@ -97,6 +102,6 @@ try{
   if(!shared.stdout.includes('# fail 0'))throw new Error('便携双端共用检查未通过');
   console.log('实际便携包的桌面共用新建、引导、空闲 Runner 释放和交还桌面通过；未启动真实桌面或发送模型请求。');
 }finally{
-  if(path.dirname(directory)!==path.join(root,'.relay-data') || !path.basename(directory).startsWith('package-check-'))throw new Error('cleanup path mismatch');
+  if(path.dirname(directory)!==path.resolve(os.tmpdir()) || !path.basename(directory).startsWith('codex-package-check-'))throw new Error('cleanup path mismatch');
   await fs.rm(directory,{recursive:true,force:true});
 }

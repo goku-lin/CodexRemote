@@ -11,6 +11,13 @@ export class ProjectOrder {
   save() {
     try { this.storage?.setItem(storageKey,JSON.stringify(Object.fromEntries(this.devices))); } catch {}
   }
+  restore(device,ids) {
+    if(!Array.isArray(ids))return;
+    const previous=this.devices.get(device);
+    if(previous?.length===ids.length && previous.every((id,index)=>id===ids[index]))return;
+    this.devices.set(device,ids.slice());
+    this.save();
+  }
   arrange(projects,device='local') {
     const saved=this.devices.get(device) || [],known=new Set(saved);
     const added=projects.filter(project=>!known.has(project.id)).map(project=>project.id);

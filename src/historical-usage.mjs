@@ -8,8 +8,8 @@ export class HistoricalUsage {
     this.pending=this.request('scan').finally(()=>{this.pending=null;});
     return this.pending;
   }
-  async query(range) {return this.request('query',normalizeUsageRange(range));}
-  request(type,range) {
+  async query(range,options={}) {return this.request('query',normalizeUsageRange(range),options);}
+  request(type,range,options={}) {
     this.worker ||= new Worker(new URL('./historical-usage-worker.mjs',import.meta.url),{workerData:{roots:this.roots,cacheFile:this.cacheFile}});
     return new Promise((resolve,reject)=>{
       const worker=this.worker,requestId=++this.sequence;
@@ -21,7 +21,7 @@ export class HistoricalUsage {
         if(result.type==='progress'){this.onProgress(result.value);return;}
         cleanup();if(result.type==='error')reject(new Error(result.error));else resolve(result.value);
       };
-      worker.on('message',message);worker.once('error',error);worker.once('exit',exited);worker.postMessage({type,range,requestId});
+      worker.on('message',message);worker.once('error',error);worker.once('exit',exited);worker.postMessage({type,range,options,requestId});
     });
   }
   async close(){const worker=this.worker;this.worker=null;if(worker)await worker.terminate();}

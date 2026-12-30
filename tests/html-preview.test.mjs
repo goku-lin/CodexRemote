@@ -6,6 +6,7 @@ import os from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {isLocalHtml,htmlReferences,htmlPreviewUrl} from '../public/html-links.js';
 import {HtmlPreviewReader} from '../src/html-preview.mjs';
+import {renderVisualizeDocument,isCompleteHtmlDocument,visualizePreviewHeaders} from '../src/visualize-host.mjs';
 import {createMediaFixture} from './media-fixture.mjs';
 import {localRequest} from '../src/connector-node.mjs';
 import {MEDIA_CHUNK_BYTES} from '../src/media-reader.mjs';
@@ -103,4 +104,66 @@ test('an existing slash-prefixed Windows HTML link opens through the authenticat
   assert.match(response.headers.get('content-security-policy'),/script-src 'none'/);
   assert.equal((await fetch(new URL('side.png',url))).status,200);
   assert.equal((await fetch(new URL('private.json',url))).status,404);
+});
+
+test('renderVisualizeDocument wraps fragments with dark Codex runtime and leaves complete documents untouched',()=>{
+  const fragment='<div id="demo"><style>#demo{color:var(--foreground)}</style><svg></svg></div><script>window.openai?.setWidgetState?.({modelContent:{ok:true}})</script>';
+  assert.equal(isCompleteHtmlDocument(fragment),false);
+  const wrapped=renderVisualizeDocument(fragment,{title:'示例图表 </script><script>alert(1)',embed:true,theme:'dark',vizId:'v123'});
+  assert.match(wrapped,/^<!doctype html>/i);
+  assert.match(wrapped,/data-theme="dark"/);
+  assert.match(wrapped,/data-visualize-embed/);
+  assert.match(wrapped,/--viz-series-1/);
+  assert.match(wrapped,/codex-visualization-initialize/);
+  assert.match(wrapped,/codex-viz-height/);
+  assert.match(wrapped,/<title>示例图表 &lt;\/script&gt;&lt;script&gt;alert\(1\)<\/title>/);
+  assert.doesNotMatch(wrapped,/<script>alert\(1\)/);
+
+  const fullDoc='<!doctype html><html><head><title>Full</title></head><body><h1>Already complete</h1></body></html>';
+  assert.equal(isCompleteHtmlDocument(fullDoc),true);
+  assert.equal(renderVisualizeDocument(fullDoc,{embed:false}),fullDoc);
+  const fullEmbed=renderVisualizeDocument(fullDoc,{embed:true,vizId:'full1'});
+  assert.match(fullEmbed,/<h1>Already complete<\/h1>/);
+  assert.match(fullEmbed,/codex-viz-height/);
+  assert.doesNotMatch(fullEmbed,/--viz-series-1/);
+  assert.match(visualizePreviewHeaders['content-security-policy'],/sandbox allow-scripts;/);
+  assert.doesNotMatch(visualizePreviewHeaders['content-security-policy'],/allow-same-origin|allow-popups|allow-top-navigation|allow-forms/);
+});
+
+test('visualize preview route wraps authorized fragments safely while keeping interactive=1 verbatim',{timeout:15000},async t=>{
+  const directory=await mkdtemp(path.join(os.tmpdir(),'relay-viz-host-')),report=path.join(directory,'demo.html');
+  const fragment='<div id="demo-viz"><button class="btn btn-primary">播放</button></div><script>document.getElementById("demo-viz").dataset.theme=window.openai?.theme</script>';
+  await writeFile(report,fragment);const fixture=await createMediaFixture({directory,files:[]});
+  t.after(async()=>{await fixture.close();assert.equal(path.dirname(directory),os.tmpdir());await rm(directory,{recursive:true,force:true});});
+  await fixture.history('\nvisualize'+JSON.stringify({path:report,title:'示例图表'})+'');
+
+  const vizUrl=new URL(htmlPreviewUrl(fixture.session.id,report,{visualize:true,embed:true,theme:'dark',vizId:'vabc',title:'示例图表'}),fixture.base);
+  const response=await fetch(vizUrl);
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('content-type'),/^text\/html; charset=utf-8$/);
+  const policy=response.headers.get('content-security-policy');
+  assert.match(policy,/sandbox allow-scripts;/);
+  assert.doesNotMatch(policy,/allow-same-origin|allow-popups|allow-top-navigation|allow-forms/);
+  assert.match(policy,/connect-src blob: data:/);
+  assert.match(policy,/https:\/\/persistent\.oaistatic\.com\/plugins\/visualize\//);
+  assert.match(policy,/frame-ancestors 'self'/);
+  assert.equal(response.headers.get('referrer-policy'),'no-referrer');
+  const body=await response.text();
+  assert.match(body,/data-theme="dark"/);
+  assert.match(body,/--viz-series-1/);
+  assert.match(body,/<button class="btn btn-primary">播放<\/button>/);
+
+  const head=await fetch(vizUrl,{method:'HEAD'});
+  assert.equal(head.status,200);
+  assert.equal((await head.text()).length,0);
+
+  // Existing interactive=1 route remains verbatim raw HTML with connect-src 'none'.
+  const rawRes=await fetch(new URL(htmlPreviewUrl(fixture.session.id,report,{interactive:true}),fixture.base));
+  assert.equal(rawRes.status,200);
+  assert.equal(await rawRes.text(),fragment);
+  assert.match(rawRes.headers.get('content-security-policy'),/connect-src 'none'/);
+
+  // Unauthorized files remain rejected with 403.
+  const denied=htmlPreviewUrl(fixture.session.id,path.join(directory,'secret.html'),{visualize:true,embed:true,theme:'dark'});
+  assert.equal((await fetch(fixture.base+denied)).status,403);
 });

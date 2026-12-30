@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {ImageUploads} from '../public/uploads.js';
+import {ImageUploads,computeUploadImageDimensions,shouldOptimizeUploadImage,UPLOAD_COMPRESS_MAX_DIM,UPLOAD_COMPRESS_MIN_BYTES} from '../public/uploads.js';
 import {Drafts} from '../public/reliability.js';
 import {hydrateImageInput} from '../src/input-media.mjs';
 
@@ -86,4 +86,15 @@ test('Runner hydrates only validated upload identifiers, leaving existing inputs
   assert.deepEqual(calls,[id]);assert.ok(!input[1].url);
   await assert.rejects(hydrateImageInput([{type:'image',uploadId:'../../private'}],async()=>assert.fail()));
   await assert.rejects(hydrateImageInput([{type:'image',uploadId:id}],async()=>'not an image'));
+});
+
+test('Round 51: upload image compression helpers resize oversized images and skip GIFs or small files',()=>{
+  assert.deepEqual(computeUploadImageDimensions(4096,2048,UPLOAD_COMPRESS_MAX_DIM),{width:2048,height:1024,resized:true});
+  assert.deepEqual(computeUploadImageDimensions(1200,800,UPLOAD_COMPRESS_MAX_DIM),{width:1200,height:800,resized:false});
+  assert.deepEqual(computeUploadImageDimensions(1000,4000,2000),{width:500,height:2000,resized:true});
+  assert.equal(shouldOptimizeUploadImage({type:'image/gif',size:5*1024*1024},3000,3000),false);
+  assert.equal(shouldOptimizeUploadImage({type:'image/png',size:500*1024},1280,720),false);
+  assert.equal(shouldOptimizeUploadImage({type:'image/png',size:UPLOAD_COMPRESS_MIN_BYTES+1},1280,720),true);
+  assert.equal(shouldOptimizeUploadImage({type:'image/jpeg',size:400*1024},2560,1440),true);
+  assert.equal(shouldOptimizeUploadImage({type:'image/webp',size:300*1024},2048,2048),false);
 });

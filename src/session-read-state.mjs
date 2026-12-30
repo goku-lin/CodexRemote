@@ -68,4 +68,32 @@ export class SessionReadState {
     if (changed) { entry.read = token; this.save(); }
     return { matched:true, changed };
   }
+  markUnread(id, fallbackToken = null) {
+    if (this.entries[id]?.completion) {
+      this.entries[id].read = null;
+      this.save();
+      return { changed: true, unread: true };
+    }
+    if (fallbackToken) {
+      this.entries[id] = { completion: canonicalToken(fallbackToken), read: null };
+      this.save();
+      return { changed: true, unread: true };
+    }
+    return { changed: false, unread: false };
+  }
+  markReadForce(id, fallbackToken = null) {
+    if (!this.entries[id]?.completion) {
+      if (!fallbackToken) return { changed: false, unread: false };
+      const token = canonicalToken(fallbackToken);
+      this.entries[id] = { completion: token, read: token };
+      this.save();
+      return { changed: true, unread: false };
+    }
+    if (this.entries[id].read !== this.entries[id].completion) {
+      this.entries[id].read = this.entries[id].completion;
+      this.save();
+      return { changed: true, unread: false };
+    }
+    return { changed: false, unread: false };
+  }
 }

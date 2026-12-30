@@ -21,7 +21,18 @@ export class TimelineViewport {
       const rect = node.getBoundingClientRect();
       return rect.bottom > bounds.top && rect.top < bounds.bottom ? [{ node, top: rect.top }] : [];
     });
+    let firstTurnAnchor = null;
+    if (!switched) {
+      for (const el of messages.querySelectorAll('[data-turn-id]')) {
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom > bounds.top && rect.top < bounds.bottom) {
+          firstTurnAnchor = { turnId: el.dataset.turnId, top: rect.top };
+          break;
+        }
+      }
+    }
     return { sessionId, inputId, switched, top: previous?.top || 0, anchors,
+      firstTurnAnchor, scrollHeight: messages.scrollHeight || 0, nearTop: (messages.scrollTop || 0) <= 400,
       positionInput: Boolean(inputId && inputId !== previous?.inputId) };
   }
 
@@ -44,7 +55,22 @@ export class TimelineViewport {
       }
     } else {
       const anchor = snapshot.anchors.find(entry => entry.node.isConnected);
-      messages.scrollTop = snapshot.top + (anchor ? anchor.node.getBoundingClientRect().top - anchor.top : 0);
+      if (anchor) {
+        messages.scrollTop = snapshot.top + (anchor.node.getBoundingClientRect().top - anchor.top);
+      } else if (snapshot.firstTurnAnchor?.turnId) {
+        const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(snapshot.firstTurnAnchor.turnId) : snapshot.firstTurnAnchor.turnId.replace(/"/g, '\\"');
+        const turnEl = messages.querySelector(`[data-turn-id="${escaped}"]`);
+        if (turnEl) messages.scrollTop = snapshot.top + (turnEl.getBoundingClientRect().top - snapshot.firstTurnAnchor.top);
+        else if (snapshot.scrollHeight > 0 && messages.scrollHeight > snapshot.scrollHeight && snapshot.nearTop) {
+          messages.scrollTop = snapshot.top + (messages.scrollHeight - snapshot.scrollHeight);
+        } else {
+          messages.scrollTop = snapshot.top;
+        }
+      } else if (snapshot.scrollHeight > 0 && messages.scrollHeight > snapshot.scrollHeight && snapshot.nearTop) {
+        messages.scrollTop = snapshot.top + (messages.scrollHeight - snapshot.scrollHeight);
+      } else {
+        messages.scrollTop = snapshot.top;
+      }
     }
     this.sessionId = snapshot.sessionId;
     if (positioned) this.inputId = snapshot.inputId || (snapshot.switched ? null : this.inputId);

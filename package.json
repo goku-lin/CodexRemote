@@ -1,6 +1,6 @@
 {
   "name": "codex-relay",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "codexRemote": {
     "updateRepository": "goku-lin/CodexRemote",
     "updateChannel": "preview"
@@ -32,6 +32,7 @@
     "werift": "0.25.0"
   },
   "devDependencies": {
-    "esbuild": "0.25.12"
+    "esbuild": "0.25.12",
+    "mermaid": "12.3.0"
   }
 }

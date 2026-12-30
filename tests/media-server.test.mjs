@@ -49,3 +49,64 @@ test('existing slash-prefixed Windows image links return both thumbnails and ori
   const original=await fetch(url);assert.equal(original.status,200);assert.equal(original.headers.get('content-type'),'image/png');assert.deepEqual(Buffer.from(await original.arrayBuffer()),png);
   assert.equal((await fetch(fixture.base+'/api/sessions/'+fixture.session.id+'/media?ref='+encodeURIComponent(image))).status,403);
 });
+
+test('Round 50: ?preview=lg and If-None-Match return 304 Not Modified without resending bytes',{timeout:15000},async t=>{
+  const directory=await mkdtemp(path.join(os.tmpdir(),'relay-media-304-'));
+  const image=path.join(directory,'photo.png');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7l0AAAAASUVORK5CYII=','base64');
+  await writeFile(image,png);
+  const variants=[];
+  const fixture=await createMediaFixture({directory,files:[image],thumbnail:async(_bytes,opts={})=>{
+    const v=opts.variant || 'sm';variants.push(v);return Buffer.from(`RIFFxxxxWEBP-${v}`);
+  }});
+  t.after(async()=>{await fixture.close();assert.equal(path.dirname(directory),os.tmpdir());await rm(directory,{recursive:true,force:true});});
+  const url=fixture.base+'/api/sessions/'+fixture.session.id+'/media?ref='+encodeURIComponent(image);
+
+  const lg1=await fetch(url+'&preview=lg');
+  assert.equal(lg1.status,200);
+  assert.equal(lg1.headers.get('content-type'),'image/webp');
+  assert.match(lg1.headers.get('cache-control') || '',/max-age=86400/);
+  const lgEtag=lg1.headers.get('etag');
+  assert.ok(lgEtag && lgEtag.includes('-lg'));
+  assert.equal((await lg1.text()),'RIFFxxxxWEBP-lg');
+
+  const lg304=await fetch(url+'&preview=lg',{headers:{'if-none-match':lgEtag}});
+  assert.equal(lg304.status,304);
+  assert.equal((await lg304.arrayBuffer()).byteLength,0);
+
+  const orig1=await fetch(url);
+  assert.equal(orig1.status,200);
+  const origEtag=orig1.headers.get('etag');
+  assert.ok(origEtag);
+  const orig304=await fetch(url,{headers:{'if-none-match':origEtag}});
+  assert.equal(orig304.status,304);
+  assert.equal((await orig304.arrayBuffer()).byteLength,0);
+});
+
+test('Round 51: privacy-mode media responses emit Cache-Control: no-store without etag and skip 304',async()=>{
+  const {serveMedia}=await import('../src/media-http.mjs');
+  const data=Buffer.from('RIFFxxxxWEBP-priv');
+  const version='a'.repeat(64);
+  const makeRes=()=>{
+    const out={status:0,headers:{},body:null,chunks:[],destroyed:false,headersSent:false,once(){},off(){},write(chunk){out.chunks.push(Buffer.from(chunk));return true;},destroy(){out.destroyed=true;}};
+    out.writeHead=(s,h)=>{out.status=s;out.headers=h;out.headersSent=true;};
+    out.end=b=>{if(b)out.chunks.push(Buffer.from(b));out.body=out.chunks.length?Buffer.concat(out.chunks):null;};
+    return out;
+  };
+  const read=async opts=>{
+    if(opts.action==='info')return {size:data.length,mime:'image/webp',name:'p.webp',version};
+    if(opts.action==='preview')return {body:data.toString('base64')};
+    return {size:data.length,mime:'image/webp',name:'p.webp',version,offset:opts.offset,body:data.subarray(opts.offset,opts.offset+opts.length).toString('base64')};
+  };
+  const previewRes=makeRes();
+  await serveMedia({method:'GET',headers:{'if-none-match':`"${version}-sm"`}},previewRes,new URL('http://x/api/sessions/1/media?ref=p&preview=1'),read,{noStore:true});
+  assert.equal(previewRes.status,200);
+  assert.equal(previewRes.headers['cache-control'],'no-store');
+  assert.equal(previewRes.headers.etag,undefined);
+
+  const rawRes=makeRes();
+  await serveMedia({method:'GET',headers:{'if-none-match':`"${version}"`}},rawRes,new URL('http://x/api/sessions/1/media?ref=p'),read,{noStore:true});
+  assert.equal(rawRes.status,200);
+  assert.equal(rawRes.headers['cache-control'],'no-store');
+  assert.equal(rawRes.headers.etag,undefined);
+});

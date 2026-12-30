@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { AgentRuns, defaultRunsDirectory, displayText, readRunJson, validRunId, writeRunJson, insideDirectory } from './agent-runs.mjs';
+import { AgentRuns, defaultRunsDirectory, displayText, readRunJson, validRunId, writeRunJson, insideDirectory, webAgentModes } from './agent-runs.mjs';
 import { loadModelRouterConfig, listConfiguredModels } from './model-router.mjs';
 import { sourceDir, projectRoot } from './layout.mjs';
 import { HtmlPreviewReader, previewHeaders } from './html-preview.mjs';
@@ -17,20 +17,22 @@ export class AgentTasks {
     this.preview = new HtmlPreviewReader();
   }
   async models() {
-    try { return listConfiguredModels(await loadModelRouterConfig(this.configFile)).filter(model => model.execution === 'claude-cli').map(({ alias, id, label }) => ({ alias, id, label })); }
+    try { return listConfiguredModels(await loadModelRouterConfig(this.configFile)).filter(model => webAgentModes.has(model.execution)).map(({ alias, id, label, execution }) => ({ alias, id, label, execution, modes:webAgentModes.get(execution) })); }
     catch { return []; }
   }
-  async start({ model = 'cc-deepseek-flash', task, cwd, mode = 'review', sessionId, parentRunId, sourceThreadId, requestId = randomUUID() }) {
+  async start({ model = 'cc-deepseek-flash', task, cwd, mode = 'review', sessionId, parentRunId, sourceThreadId, projectId, requestId = randomUUID() }) {
     if (typeof task !== 'string' || !task.trim() || task.length > 200_000) throw failure('请输入 1–200000 字符的任务。');
     if (!['review', 'implement'].includes(mode) || !validRunId(requestId)) throw failure('任务模式或请求编号无效。');
     if (sessionId && !validRunId(sessionId)) throw failure('CC 会话编号无效。');
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !fs.statSync(cwd).isDirectory()) throw failure('请选择已存在的绝对工作目录。');
     let config;
     try { config = await loadModelRouterConfig(this.configFile); }
-    catch { throw failure('本机 CC 模型配置无法读取，请在本机检查委派配置。'); }
-    const entry = listConfiguredModels(config).find(item => item.alias === model && item.execution === 'claude-cli');
-    if (!entry) throw failure('这个模型没有配置为 Claude Code 执行器。');
-    const job = { requestId, model, task, cwd: path.resolve(cwd), mode, sessionId, parentRunId, sourceThreadId };
+    catch { throw failure('本机模型配置无法读取，请在本机检查委派配置。'); }
+    const entry = listConfiguredModels(config).find(item => item.alias === model && webAgentModes.has(item.execution));
+    if (!entry) throw failure('没有找到这个执行器配置。');
+    if (!webAgentModes.get(entry.execution).includes(mode)) throw failure('此执行器不支持所选任务权限。');
+    if (sessionId && entry.execution!=='claude-cli') throw failure('此执行器暂不支持从任务面板续聊。');
+    const job = { requestId, model, task, cwd: path.resolve(cwd), mode, sessionId, parentRunId, sourceThreadId, projectId };
     const fingerprint = createHash('sha256').update(JSON.stringify(job)).digest('hex');
     const directory = this.runs.path(requestId);
     fs.mkdirSync(this.runs.directory, { recursive: true });
@@ -41,9 +43,9 @@ export class AgentTasks {
       if (old?.fingerprint !== fingerprint) throw failure('这个请求编号已经用于另一项任务。', 409);
       return { run: this.runs.get(requestId), duplicate: true };
     }
-    // Reserve the ID before launching. The worker alone owns the CC process.
+    // Reserve the ID before launching. The worker alone owns the executor process.
     writeRunJson(path.join(directory, 'job.json'), { ...job, fingerprint, configFile: this.configFile });
-    const queued = { id: requestId, alias: model, model: entry.id, execution: 'claude-cli', state: 'queued', cwd: job.cwd, mode, title: displayText(task.trim().split('\n')[0], 100), sessionId: sessionId || null, parentRunId: parentRunId || null, sourceThreadId: sourceThreadId || null, createdAt: Date.now(), activeTools: [], toolCallCount: 0 };
+    const queued = { id: requestId, alias: model, model: entry.id, execution: entry.execution, state: 'queued', cwd: job.cwd, mode, projectId:projectId || null, title: displayText(task.trim().split('\n')[0], 100), sessionId: sessionId || null, parentRunId: parentRunId || null, sourceThreadId: sourceThreadId || null, createdAt: Date.now(), activeTools: [], toolCallCount: 0 };
     writeRunJson(path.join(directory, 'status.json'), queued);
     await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [path.join(sourceDir, 'agent-task-worker.mjs'), directory], {
@@ -60,10 +62,10 @@ export class AgentTasks {
   }
   async continue(id, body) {
     const previous = this.runs.get(id);
-    if (!previous?.sessionId) throw failure('这个任务没有可续聊的 CC 会话。');
+    if (previous?.execution!=='claude-cli' || !previous.sessionId) throw failure('这个任务没有可续聊的 Claude Code 会话。');
     const duplicate = validRunId(body.requestId) && readRunJson(path.join(this.runs.path(body.requestId), 'job.json'));
     if (!duplicate && this.runs.list().some(run => run.sessionId === previous.sessionId && (run.active || run.state === 'unknown'))) throw failure('这个 CC 会话仍在执行或状态待核实，请先等待或停止任务。', 409);
-    return this.start({ ...body, model: previous.alias, cwd: previous.cwd, mode: previous.mode, sessionId: previous.sessionId, parentRunId: id, sourceThreadId: previous.sourceThreadId });
+    return this.start({ ...body, model: previous.alias, cwd: previous.cwd, mode: previous.mode, sessionId: previous.sessionId, parentRunId: id, sourceThreadId: previous.sourceThreadId, projectId:previous.projectId });
   }
   async artifact(id, artifactId, resource) {
     const selected = this.runs.files(id).find(file => file.id === artifactId);

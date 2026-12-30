@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { zstdCompressSync } from 'node:zlib';
 import {accountLimits,contextUsage,projectCounts,quotaWindowName,compactTokens,TokenRateTracker} from '../public/usage.js';
 import {LiveConnection} from '../public/reliability.js';
 
@@ -43,4 +48,41 @@ test('token rate uses reported output counters, stays scoped to the call turn/mo
   const normalized=contextUsage({last:{totalTokens:30,outputTokens:10},total:{totalTokens:100,outputTokens:40}},5000,{turnId:'turn',model:'gpt-6-astra'});
   assert.equal(normalized.totalOutputTokens,40);assert.equal(normalized.model,'gpt-6-astra');
   assert.equal(compactTokens(100000000),'1亿');assert.equal(compactTokens(null),'—');
+});
+
+test('historical usage worker indexes token counts from compressed .jsonl.zst rollouts', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-usage-zst-'));
+  let worker;
+  t.after(async () => {
+    if (worker) await worker.terminate();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+  const cacheFile = path.join(dir, 'usage.sqlite');
+  const records = [
+    { type: 'turn_context', timestamp: '2026-12-01T01:00:00.000Z', payload: { model: 'gpt-6.3-astra', turn_id: 'turn-1' } },
+    { type: 'event_msg', timestamp: '2026-12-01T01:00:01.000Z', payload: { type: 'task_started', turn_id: 'turn-1' } },
+    { type: 'event_msg', timestamp: '2026-12-01T01:00:05.000Z', payload: { type: 'token_count', info: {
+      total_token_usage: { total_tokens: 1500, input_tokens: 1200, cached_input_tokens: 200, output_tokens: 300, reasoning_output_tokens: 50 },
+      last_token_usage: { total_tokens: 1500, input_tokens: 1200, cached_input_tokens: 200, output_tokens: 300, reasoning_output_tokens: 50 }
+    } } }
+  ];
+  const content = records.map(item => JSON.stringify(item)).join('\n');
+  await writeFile(path.join(dir, 'rollout-zst.jsonl.zst'), zstdCompressSync(Buffer.from(content, 'utf8')));
+  worker = new Worker(new URL('../src/historical-usage-worker.mjs', import.meta.url), { workerData: { cacheFile, roots: [dir] } });
+  const result = await new Promise((resolve, reject) => {
+    worker.on('message', msg => {
+      if (msg.requestId !== 1) return;
+      if (msg.type === 'result') resolve(msg.value);
+      else if (msg.type === 'error') reject(new Error(msg.error));
+    });
+    worker.once('error', reject);
+    worker.postMessage({ requestId: 1, type: 'scan' });
+  });
+  await worker.terminate();
+  worker = null;
+  assert.equal(result.files, 1);
+  assert.equal(result.unreadableFiles, 0);
+  assert.equal(result.totalTokens, 1500);
+  assert.equal(result.models[0].model, 'gpt-6.3-astra');
+  assert.equal(result.models[0].outputTokens, 300);
 });

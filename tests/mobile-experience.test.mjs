@@ -82,3 +82,45 @@ test('installed shell revision changes with frontend updates and automatically i
   assert.notEqual(first.match(/SHELL_CACHE='([^']+)'/)[1],second.match(/SHELL_CACHE='([^']+)'/)[1]);
   await writeFile(path.join(directory,'new-module.js'),'new module');assert.match(applicationWorker(directory),/\/new-module\.js/);
 });
+
+test('service worker uses network-first for public shell with offline fallback and calls skipWaiting on install',async()=>{
+  const handlers={},cached=new Map(),putCalls=[];
+  let skipped=false,online=true;
+  const source=await readFile(new URL('../public/notification-worker.js',import.meta.url),'utf8');
+  const sandbox={
+    self:{
+      location:{origin:'https://relay.test'},
+      addEventListener:(name,fn)=>handlers[name]=fn,
+      skipWaiting:async()=>{skipped=true;}
+    },
+    caches:{
+      open:async()=>({
+        addAll:async()=>{},
+        put:async(k,v)=>{putCalls.push(k);cached.set(k,v);},
+        match:async k=>cached.get(k)
+      })
+    },
+    fetch:async()=>{
+      if(!online)throw new Error('offline');
+      return {ok:true,source:'network',clone(){return {ok:true,source:'cached-copy'};}};
+    },
+    URL,
+    Request:function MockRequest(url,opts){this.url=url;this.opts=opts;}
+  };
+  vm.runInNewContext(source,sandbox);
+  let installPromise;
+  handlers.install({waitUntil:p=>{installPromise=p;}});
+  await installPromise;
+  assert.equal(skipped,true);
+
+  let respPromise;
+  handlers.fetch({request:{url:'https://relay.test/app.js',method:'GET'},respondWith:p=>{respPromise=p;}});
+  const netResp=await respPromise;
+  assert.equal(netResp.source,'network');
+  assert.deepEqual(putCalls,['/app.js']);
+
+  online=false;
+  handlers.fetch({request:{url:'https://relay.test/app.js',method:'GET'},respondWith:p=>{respPromise=p;}});
+  const offlineResp=await respPromise;
+  assert.equal(offlineResp.source,'cached-copy');
+});

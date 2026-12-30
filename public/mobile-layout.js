@@ -13,7 +13,7 @@ export function setupMobileLayout({window:win=window,document:doc=document,onRes
   doc.addEventListener('keydown',event=>{if(event.key==='Escape')closeTools();});
   const update=()=>{
     const mobile=win.matchMedia('(max-width:650px)').matches,view=win.visualViewport;
-    const focused=doc.activeElement===field,height=view?.height || win.innerHeight;
+    const focused=doc.activeElement===field || doc.activeElement?.id==='t3PromptInput',height=view?.height || win.innerHeight;
     if(!focused)baseline=Math.max(win.innerHeight,height);else baseline=Math.max(baseline,win.innerHeight);
     const compact=keyboardLayout({mobile,focused,height,baseline,scale:view?.scale || 1});
     doc.documentElement.classList.toggle('keyboard-open',compact);

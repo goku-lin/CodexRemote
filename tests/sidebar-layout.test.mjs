@@ -22,6 +22,13 @@ test('sidebar unifies pending items and keeps historical usage separate from hea
   assert.match(sidebar,/id="noticeSettingsBtn".*aria-controls="noticeSettings"/);
   assert.doesNotMatch(html,/id="deviceSelect"|class="device-picker"/);
   assert.match(html,/id="projectSortStatus".*aria-live="polite"/);
-  assert.match(sidebar,/id="chatgptSidebar"[\s\S]*id="chatgptThreadList"/);
+  assert.match(sidebar,/id="hideSidebarBtn"[\s\S]*id="modeTabs"/);
+  assert.match(sidebar,/data-quick-mode="codex"[\s\S]*data-quick-mode="t3"/);
+  assert.match(html,/id="codexLimitBanner"/);
+  assert.match(html,/id="t3LimitBanner"/);
+  assert.doesNotMatch(html,/id="chatgptSidebar"|id="chatgptView"|id="productSwitcherBtn"|id="inspectorBadge"/);
+  assert.doesNotMatch(header,/id="interruptBtn"|id="t3StopBtn"/);
+  assert.match(composer,/id="interruptBtn"/);
+  assert.match(html,/id="t3Composer"[\s\S]*id="t3StopBtn"[\s\S]*id="t3SendBtn"/);
   assert.doesNotMatch(html,/id="chatgptBackToCodexBtn"|id="floatingCodexExit"|id="floatingInspectorRestore"|class="chatgpt-threads"/);
 });

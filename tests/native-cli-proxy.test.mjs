@@ -92,3 +92,46 @@ test('compiled CLI shim and Desktop stdio share one child with native Relay RPCs
   assert.ok(!received.some(x => ['tools/call', 'thread/start', 'thread/fork'].includes(x.method)));
   assert.ok(!desktopMessages.some(x => x.result?.turn));
 });
+
+test('non-desktop app-server invocation passes through without creating a native endpoint file', { skip: !available, timeout: 12_000 }, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-passthrough-'));
+  const originalCli = path.join(directory, 'fixture-core.exe');
+  const sourceFile = path.join(directory, 'core.cs');
+  const endpointFile = path.join(directory, 'endpoint.json');
+  const configFile = path.join(directory, 'configuration.json');
+  const proxyFile = path.resolve('native-cli-proxy.mjs');
+  let child, lines;
+  t.after(async () => {
+    lines?.close();
+    if (child && child.exitCode === null) {
+      const exited = once(child, 'exit'); child.stdin.end();
+      const timeout = setTimeout(() => child.kill(), 3000);
+      await exited; clearTimeout(timeout);
+    }
+    await rm(directory, { recursive: true, force: true });
+  });
+  const source = [
+    'using System; using System.Collections.Generic; using System.Web.Script.Serialization;',
+    'public class CoreFixture { public static int Main(string[] args) {',
+    'Console.InputEncoding = new System.Text.UTF8Encoding(false); Console.OutputEncoding = new System.Text.UTF8Encoding(false);',
+    'var serializer = new JavaScriptSerializer(); string line;',
+    'while ((line = Console.ReadLine()) != null) {',
+    'var message = serializer.Deserialize<Dictionary<string,object>>(line);',
+    'Console.WriteLine(serializer.Serialize(new { id = message["id"], result = new { echoed = Environment.GetEnvironmentVariable("CODEX_CLI_PATH"), argv = args } }));',
+    '} return 0; } }'
+  ].join('\n');
+  await writeFile(sourceFile, source);
+  await exec(compiler, ['/nologo', '/target:exe', '/reference:System.Web.Extensions.dll', '/out:' + originalCli, sourceFile], { windowsHide: true });
+  await writeFile(configFile, JSON.stringify({ cliPath: originalCli, endpointFile }));
+  child = spawn(process.execPath, [proxyFile, configFile, 'app-server', '--listen', 'stdio://'], {
+    windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+  });
+  lines = readline.createInterface({ input: child.stdout });
+  const replyPromise = once(lines, 'line');
+  child.stdin.write(JSON.stringify({ id: 'ping', method: 'ping' }) + '\n');
+  const [line] = await replyPromise;
+  const reply = JSON.parse(line);
+  assert.equal(reply.result.echoed, originalCli);
+  assert.deepEqual(reply.result.argv, ['app-server', '--listen', 'stdio://']);
+  await assert.rejects(access(endpointFile));
+});

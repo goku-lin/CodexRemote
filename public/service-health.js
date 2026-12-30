@@ -1,14 +1,16 @@
 import {syncHtml} from './dom-sync.js';
 import {setupNetworkCheck} from './network-check.js';
 let api,poll;
-const labels={relay:'后台服务',runner:'执行设备',desktop:'桌面连接',tailscale:'Tailscale',external:'远程入口'};
+const labels={relay:'后台服务',runner:'执行设备',desktop:'桌面连接',tailscale:'Tailscale',external:'远程入口',t3:'T3 多模型'};
 const escape=value=>String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 export function renderServiceHealth(value){
   const button=document.getElementById('healthOpenBtn');if(!button)return;
   const networkPanel=document.getElementById('networkCheckPanel');if(networkPanel)networkPanel.hidden=value.networkCheckRevision!==1;
-  const entries=Object.entries(labels).map(([key,label])=>({label,...value[key]}));
+  const entries=Object.entries(labels).filter(([key])=>key!=='t3' || value[key]).map(([key,label])=>({label,...value[key]}));
   const bad=entries.some(entry=>['error','offline','unknown','warning'].includes(entry.state));
-  button.textContent=bad ? '连接检查 · 需要处理' : value.checking ? '连接检查 · 检查中' : '连接检查';
+  const statusText=bad ? '连接检查 · 需要处理' : value.checking ? '连接检查 · 检查中' : '连接检查';
+  if(button.querySelector?.('#sidebarRunner')){button.title=statusText;button.setAttribute?.('aria-label',statusText);}
+  else button.textContent=statusText;
   button.classList.toggle('health-warning',bad);
   const body=entries.map(entry=>`<div class="health-row" data-node-key="health-${escape(entry.label)}"><span>${escape(entry.label)}</span><strong class="health-${escape(entry.state)}">${escape(entry.message)}</strong></div>`).join('');
   const url=value.external?.url;

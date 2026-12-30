@@ -3,7 +3,89 @@ import path from 'node:path';
 import {RTCPeerConnection} from 'werift';
 import {supervise} from './supervisor.mjs';
 import {executionPath} from './device-gateway.mjs';
+import {independentPort} from './independent-node.mjs';
 import {PeerWire} from '../public/peer-wire.js';
+import {resolveConnectorServers} from './hub-link.mjs';
+
+export {resolveConnectorServers};
+
+export function startHubUplink({base,config,version='0'.repeat(20),onStatus=()=>{}}={}){
+  const servers=resolveConnectorServers(config);
+  if(!servers.length)throw new Error('缺少主电脑上游地址');
+  const peers=new ConnectorPeers({base,deviceId:config.id}),abort=new AbortController();
+  let closing=false,activeIdx=0,backoffMs=1500;
+  const headers={'content-type':'application/json','x-codex-relay-token':config.token};
+  const nextDelay=()=>new Promise(resolve=>{
+    const timer=setTimeout(resolve,backoffMs);
+    abort.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve();},{once:true});
+  });
+  const bumpBackoff=()=>{backoffMs=Math.min(10_000,backoffMs===1500?3000:backoffMs===3000?5000:10_000);};
+  const currentServer=()=>servers[activeIdx % servers.length];
+  const rotateServer=()=>{if(servers.length>1)activeIdx=(activeIdx+1)%servers.length;};
+  const post=async(serverUrl,payload)=>{
+    const response=await fetch(serverUrl+'/api/runner/'+config.id+'/events',{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.timeout(10_000)});
+    if(!response.ok)throw new Error('中转授权失效 '+response.status);
+  };
+  const replay=async serverUrl=>{
+    const result=await localRequest(base,{path:'/api/bootstrap'});
+    if(result.status!==200)throw new Error('本地服务未就绪');
+    await post(serverUrl,{type:'device_snapshot',snapshot:JSON.parse(Buffer.from(result.body,'base64'))});
+  };
+  const events=(async()=>{
+    while(!closing){
+      const serverUrl=currentServer();
+      try{
+        await consumeSse(base+'/api/events',{},async(type,data)=>{
+          peers.event(type,data);
+          await post(currentServer(),type==='snapshot' ? {type:'device_snapshot',snapshot:data} : {type:'device_event',eventType:type,data});
+        },abort.signal);
+      }catch{/* Reopen with a full snapshot after an upstream gap. */}
+      if(!closing)await nextDelay();
+    }
+  })();
+  const commands=(async()=>{
+    while(!closing){
+      const serverUrl=currentServer();
+      try{
+        const query=new URLSearchParams({name:config.name,cwd:config.cwd || '',platform:'Windows · 双模直连',version,executionRelay:'1'});
+        onStatus({connected:false,server:serverUrl});
+        let markedConnected=false;
+        await consumeSse(serverUrl+'/api/runner/'+config.id+'/commands?'+query,headers,async(type,message)=>{
+          if(!markedConnected){markedConnected=true;backoffMs=1500;onStatus({connected:true,server:serverUrl});}
+          if(type==='heartbeat'){await post(serverUrl,{type:'heartbeat'});return;}
+          if(message.type!=='deviceGateway'){if(message.type==='readCatalog' || message.type==='listThreads')await replay(serverUrl);return;}
+          // Do not block the upstream SSE reader while answering a long API request.
+          (async()=>{let result,error;try{
+            if(message.action==='http')result=await localRequest(base,message.request);
+            else if(message.action==='offer')result=await peers.offer(message);
+            else if(message.action==='lease')result=peers.lease(message.peerId);
+            else if(message.action==='close'){peers.close(message.peerId);result={ok:true};}
+            else throw new Error('不支持的连接操作');
+          }catch(value){error=value.message;}await post(serverUrl,{type:'gateway_reply',requestId:message.requestId,result,error}).catch(()=>{});})().catch(()=>{});
+        },abort.signal);
+      }catch(error){
+        onStatus({connected:false,server:serverUrl,error:error?.message || '连接中断'});
+        rotateServer();
+        bumpBackoff();
+      }
+      if(!closing)await nextDelay();
+    }
+  })();
+  function stop(){if(closing)return;closing=true;abort.abort();peers.stop();}
+  const done=Promise.all([events,commands]).then(()=>{stop();});
+  return {stop,done,activeServer:currentServer};
+}
+
+export async function runConnectorNode({app,node,config,state,version}){
+  const isHybrid=config.mode==='hybrid' || config.port!=null;
+  const port=isHybrid ? independentPort(config.port || 4317) : await availablePort(),base='http://127.0.0.1:'+port;
+  // A single local Relay owns receipts, queues and Codex. Both hub and local/independent routes reach it.
+  const service=supervise(node,[path.join(app,'server.mjs')],{cwd:app,windowsHide:true,stdio:['pipe','inherit','inherit'],env:{...process.env,HOST:'127.0.0.1',PORT:String(port),CODEX_RELAY_EXECUTION_NODE:'1',...(isHybrid?{CODEX_RELAY_CONNECTION_MODE:'hybrid'}:{}),CODEX_RELAY_NO_EMBEDDED:'',CODEX_RELAY_LOCAL_DEVICE_ID:config.id,CODEX_RELAY_LOCAL_DEVICE_NAME:config.name,CODEX_RELAY_DATA_DIR:state,CODEX_WORKSPACE:config.cwd,CODEX_RELAY_TOKEN:config.token,CODEX_RELAY_RELEASE_ID:version,CODEX_RELAY_PARENT_PIPE:'1'}});
+  const uplink=startHubUplink({base,config,version});
+  function stop(){uplink.stop();service.stop();process.stdin.pause();}
+  process.once('SIGINT',stop);process.once('SIGTERM',stop);process.stdin.resume();process.stdin.once('end',stop);
+  await uplink.done;stop();
+}
 
 export async function availablePort(){const socket=net.createServer();await new Promise((resolve,reject)=>{socket.once('error',reject);socket.listen(0,'127.0.0.1',resolve);});const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));return port;}
 export async function localRequest(base,{path:target,method='GET',body,headers={}}){
@@ -57,34 +139,4 @@ export class ConnectorPeers {
   }}
   close(id){const peer=this.peers.get(id);if(!peer)return;this.peers.delete(id);Promise.resolve(peer.pc.close()).catch(()=>{});}
   stop(){clearInterval(this.timer);for(const id of this.peers.keys())this.close(id);}
-}
-
-export async function runConnectorNode({app,node,config,state,version}){
-  const port=await availablePort(),base='http://127.0.0.1:'+port;
-  // A single local Relay owns receipts, queues and Codex. Both routes reach it.
-  const service=supervise(node,[path.join(app,'server.mjs')],{cwd:app,windowsHide:true,stdio:['pipe','inherit','inherit'],env:{...process.env,HOST:'127.0.0.1',PORT:String(port),CODEX_RELAY_EXECUTION_NODE:'1',CODEX_RELAY_NO_EMBEDDED:'',CODEX_RELAY_LOCAL_DEVICE_ID:config.id,CODEX_RELAY_LOCAL_DEVICE_NAME:config.name,CODEX_RELAY_DATA_DIR:state,CODEX_WORKSPACE:config.cwd,CODEX_RELAY_TOKEN:config.token,CODEX_RELAY_RELEASE_ID:version,CODEX_RELAY_PARENT_PIPE:'1'}});
-  const peers=new ConnectorPeers({base,deviceId:config.id}),abort=new AbortController();let closing=false;
-  const headers={'content-type':'application/json','x-codex-relay-token':config.token};
-  const post=async payload=>{const response=await fetch(config.server+'/api/runner/'+config.id+'/events',{method:'POST',headers,body:JSON.stringify(payload),signal:AbortSignal.timeout(10_000)});if(!response.ok)throw new Error('中转授权失效 '+response.status);};
-  const delay=()=>new Promise(resolve=>setTimeout(resolve,1500));
-  const replay=async()=>{const result=await localRequest(base,{path:'/api/bootstrap'});if(result.status!==200)throw new Error('本地服务未就绪');await post({type:'device_snapshot',snapshot:JSON.parse(Buffer.from(result.body,'base64'))});};
-  const events=(async()=>{while(!closing){try{await consumeSse(base+'/api/events',{},async(type,data)=>{peers.event(type,data);await post(type==='snapshot' ? {type:'device_snapshot',snapshot:data} : {type:'device_event',eventType:type,data});},abort.signal);}catch{/* Reopen with a full snapshot after an upstream gap. */}if(!closing)await delay();}})();
-  const commands=(async()=>{while(!closing){try{
-    const query=new URLSearchParams({name:config.name,cwd:config.cwd,platform:'Windows · 直连',version,executionRelay:'1'});
-    await consumeSse(config.server+'/api/runner/'+config.id+'/commands?'+query,headers,async(type,message)=>{
-      if(type==='heartbeat'){await post({type:'heartbeat'});return;}
-      if(message.type!=='deviceGateway'){if(message.type==='readCatalog' || message.type==='listThreads')await replay();return;}
-      // Do not block the upstream SSE reader while answering a long API request.
-      (async()=>{let result,error;try{
-        if(message.action==='http')result=await localRequest(base,message.request);
-        else if(message.action==='offer')result=await peers.offer(message);
-        else if(message.action==='lease')result=peers.lease(message.peerId);
-        else if(message.action==='close'){peers.close(message.peerId);result={ok:true};}
-        else throw new Error('不支持的连接操作');
-      }catch(value){error=value.message;}await post({type:'gateway_reply',requestId:message.requestId,result,error}).catch(()=>{});})().catch(()=>{});
-    },abort.signal);
-  }catch{}if(!closing)await delay();}})();
-  function stop(){if(closing)return;closing=true;abort.abort();peers.stop();service.stop();}
-  process.once('SIGINT',stop);process.once('SIGTERM',stop);process.stdin.resume();process.stdin.once('end',stop);
-  await Promise.all([events,commands]);stop();
 }

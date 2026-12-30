@@ -87,3 +87,18 @@ test('background worker displays a visible notification with a safe conversation
   let done;handlers.push({data:{json:()=>({title:'Codex · 任务完成',sessionId:'one',body:'点击查看'})},waitUntil:promise=>done=promise});await done;
   assert.equal(notifications.length,1);assert.equal(notifications[0].options.data.sessionId,'one');
 });
+
+test('multi-device Web Push prefixes device name in title without leaking private session title or content',async t=>{
+  const sent=[];
+  const push=new BackgroundNotifications({directory:await directory(t),send:async(s,payload)=>sent.push(JSON.parse(payload))});
+  const sub=subscription();
+  push.subscribe('owner',Date.now()+60000,sub);
+  const s={id:'lap-1',deviceId:'pc-lap',status:'running',activeTurnId:'t1',pendingAttention:[],title:'super secret title',events:[{text:'secret content'}]};
+  push.observe([s],{baseline:true,multiDevice:true,deviceNameFor:id=>id==='pc-lap'?'笔记本':'主机电脑'});
+  push.observe([{...s,status:'done',completionToken:'t1'}],{multiDevice:true,deviceNameFor:id=>id==='pc-lap'?'笔记本':'主机电脑'});
+  await idle(push);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].title,'[笔记本] Codex · 本回合已完成');
+  assert.equal(sent[0].body,'点击查看对应对话。');
+  assert.doesNotMatch(JSON.stringify(sent),/super secret|secret content/);
+});

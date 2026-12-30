@@ -109,3 +109,33 @@ test('a lost disable response still attempts to re-enable the same public mappin
   await assert.rejects(health.restartIngress(networkConfig(settings)),/response lost/);
   assert.deepEqual(calls.filter(args=>args[0]==='funnel'),[['funnel','--https=443','off'],['funnel','--bg','--yes','--https=443','http://127.0.0.1:4317']]);
 });
+
+test('dedicated :8443 Funnel config ignores unrelated :443 service and recovers only :8443',async t=>{
+  const dedicated={externalOrigin:'https://relay.tail-test.ts.net:8443',privateOrigin:'',accessMode:'hybrid'};
+  const parsed=networkConfig(dedicated);
+  assert.equal(parsed.externalPort,8443);
+  assert.equal(parsed.privatePort,null);
+  const serve={
+    TCP:{443:{HTTPS:true},8443:{HTTPS:true}},
+    Web:{
+      'relay.tail-test.ts.net:443':{Handlers:{'/':{Proxy:'http://127.0.0.1:8888'}}},
+      'relay.tail-test.ts.net:8443':{Handlers:{'/':{Proxy:'http://127.0.0.1:4317'}}}
+    },
+    AllowFunnel:{'relay.tail-test.ts.net:443':true,'relay.tail-test.ts.net:8443':true}
+  };
+  assert.equal(forwardingState(serve,parsed,4317),'ready');
+  await probeAccess(dedicated.externalOrigin,{
+    publicIngress:true,
+    resolve:async()=>['208.111.34.11'],
+    connect:async(url,address)=>{assert.equal(url,dedicated.externalOrigin);assert.equal(address,'208.111.34.11');return {required:true,local:false};}
+  });
+  const {health,calls}=await fixture(t,{serve});
+  await writeFile(path.join(health.dataDir,'network.json'),JSON.stringify(dedicated));
+  let attempts=0;
+  health.probe=async(url,options)=>{assert.equal(url,dedicated.externalOrigin);assert.equal(options.publicIngress,true);if(attempts++===0)throw new Error('TLS reset');return {state:'ready'};};
+  const report=await health.check({recover:true,manual:true});
+  assert.equal(report.tailscale.state,'ready');
+  assert.equal(report.external.state,'ready');
+  assert.deepEqual(calls.filter(args=>args[0]==='funnel'),[['funnel','--https=8443','off'],['funnel','--bg','--yes','--https=8443','http://127.0.0.1:4317']]);
+  assert.ok(!calls.some(args=>args.includes('--https=443')));
+});

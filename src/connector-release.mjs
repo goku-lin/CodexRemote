@@ -11,10 +11,12 @@ import {buildManagerHost,buildManagerLauncher,buildManagerSetup} from './manager
 import {applicationEntries} from './application-entries.mjs';
 import {assertPublicFiles} from './release-privacy.mjs';
 import {dependencyNotices} from './dependency-notices.mjs';
+import {buildMermaidView} from './mermaid-bundle.mjs';
 
 export const releaseDirectory=(root,dataDir)=>path.join(dataDir || path.join(root,'.relay-data'),'releases');
-export async function buildRelease(root,{dataDir,nodePath=process.execPath,publish=true,publicBuild=false}={}){
+export async function buildRelease(root,{dataDir,nodePath=process.execPath,publish=true,publicBuild=false,legacyLan=false}={}){
   if(publicBuild&&publish)throw new Error('公开构建不能覆盖局域网 OTA 发布，请使用 --candidate。');
+  if(publicBuild&&legacyLan)throw new Error('公开构建不能使用 --legacy-lan。');
   const expected=(await fs.readFile(path.join(root,'.node-version'),'utf8')).trim();
   const runtimeVersion=(await promisify(execFile)(nodePath,['--version'],{windowsHide:true,timeout:10000})).stdout.trim();
   if(runtimeVersion!=='v'+expected)throw new Error('安装包需使用已验证的 Node.js '+expected+' 构建，当前运行环境为 '+runtimeVersion+'。');
@@ -37,7 +39,7 @@ export async function buildRelease(root,{dataDir,nodePath=process.execPath,publi
     let bytes=await fs.readFile(from);
     if(name==='push-runtime.mjs')bytes=Buffer.from("import {createRequire} from 'node:module';const runtime=createRequire(import.meta.url)('./push-runtime.cjs');export const generateVAPIDKeys=runtime.generateVAPIDKeys;export const sendNotification=runtime.sendNotification;\n");
     // The source and packaged applications share the same modules.
-    if(name.endsWith('.mjs'))bytes=Buffer.from(bytes.toString('utf8').replaceAll("'../public/", "'./public/"));
+    if(name.endsWith('.mjs'))bytes=Buffer.from(bytes.toString('utf8').replaceAll("'../public/", "'./public/").replaceAll('"../public/', '"./public/'));
     return {name:'app/'+name,bytes};
   }));
   files.push({name:'app/manager-host.exe',bytes:await buildManagerHost(root)});
@@ -46,7 +48,9 @@ export async function buildRelease(root,{dataDir,nodePath=process.execPath,publi
   files.push({name:'app/connector-runtime.cjs',bytes:Buffer.from(bundled.outputFiles[0].contents)});
   const pushBundled=await build({entryPoints:[path.join(codeRoot,'push-runtime.mjs')],bundle:true,platform:'node',target:'node22',format:'cjs',write:false,minify:true,metafile:true,logLevel:'silent'});
   files.push({name:'app/push-runtime.cjs',bytes:Buffer.from(pushBundled.outputFiles[0].contents)});
-  files.push(...await dependencyNotices([...new Set([...Object.keys(bundled.metafile.inputs),...Object.keys(pushBundled.metafile.inputs)])]));
+  const mermaid = await buildMermaidView(root);
+  files.push({name:'app/public/mermaid-view.js',bytes:Buffer.from(mermaid.outputFiles[0].contents)});
+  files.push(...await dependencyNotices([...new Set([...Object.keys(bundled.metafile.inputs),...Object.keys(pushBundled.metafile.inputs),...Object.keys(mermaid.metafile.inputs)])]));
   const node=await fs.readFile(nodePath);
   // Windows executables, not a path or runtime specific to the publishing PC.
   if(node.subarray(0,2).toString()!=='MZ')throw new Error('请在 Windows 上使用 node.exe 打包连接器');
@@ -56,18 +60,23 @@ export async function buildRelease(root,{dataDir,nodePath=process.execPath,publi
   const digest=crypto.createHash('sha256').update(JSON.stringify({updates,sequence}));for(const file of files)digest.update(file.name).update('\0').update(file.bytes);
   const version=digest.digest('hex').slice(0,20);
   const metadata=Buffer.from(JSON.stringify({version,releaseVersion:pkg.version,nodeVersion:runtimeVersion,distribution:publicBuild?'public':'lan',signingPublicKey:signing.publicKey,updates}));
-  const packaged=files.map(file=>({...file,name:'versions/'+version+'/'+file.name}));
-  packaged.push({name:'versions/'+version+'/release.json',bytes:metadata},{name:'release.json',bytes:metadata},
-    {name:'current.json',bytes:Buffer.from(JSON.stringify({version}))},{name:'manager.json',bytes:Buffer.from(JSON.stringify({version}))},
-    {name:'CodexRemote.exe',bytes:launcher},{name:'portable.json',bytes:Buffer.from('{"schema":1}')},
-    {name:'README.txt',bytes:Buffer.from('\ufeff解压后双击 CodexRemote.exe。启动、外网配置、密码、更新和重启均在应用中操作。\r\n本机数据保存在 state 文件夹；移动应用时请移动整个文件夹。\r\n')});
-  for(const [name,value] of Object.entries(applicationEntries()))packaged.push({name,bytes:Buffer.from(value)});
+  const packaged=legacyLan
+    ? [...files,{name:'release.json',bytes:metadata}]
+    : [
+        ...files.map(file=>({...file,name:'versions/'+version+'/'+file.name})),
+        {name:'versions/'+version+'/release.json',bytes:metadata},{name:'release.json',bytes:metadata},
+        {name:'current.json',bytes:Buffer.from(JSON.stringify({version}))},{name:'manager.json',bytes:Buffer.from(JSON.stringify({version}))},
+        {name:'CodexRemote.exe',bytes:launcher},{name:'portable.json',bytes:Buffer.from('{"schema":1}')},
+        {name:'README.txt',bytes:Buffer.from('\ufeff解压后双击 CodexRemote.exe。启动、外网配置、密码、更新和重启均在应用中操作。\r\n本机数据保存在 state 文件夹；移动应用时请移动整个文件夹。\r\n')},
+        ...Object.entries(applicationEntries()).map(([name,value])=>({name,bytes:Buffer.from(value)}))
+      ];
   assertPublicFiles(packaged.map(file=>file.name));
   const bytes=createArchive(packaged);await fs.mkdir(directory,{recursive:true});
-  const filename='CodexRemote-Portable-v'+pkg.version+'-win-x64.zip',manifest={...signRelease({version,filename,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),size:bytes.length,sequence},signing),builtAt:sequence};
+  const filename=legacyLan ? 'connector-'+version+'.zip' : 'CodexRemote-Portable-v'+pkg.version+'-win-x64.zip';
+  const manifest={...signRelease({version,filename,sha256:crypto.createHash('sha256').update(bytes).digest('hex'),size:bytes.length,sequence},signing),builtAt:sequence};
   await fs.writeFile(path.join(directory,filename),bytes);
-  const setupPath=path.join(directory,'CodexRemote-Setup-v'+pkg.version+'-win-x64.exe');
-  await buildManagerSetup(root,{archive:path.join(directory,filename),manifest,publicKey:signing.publicKey,output:setupPath});
+  const setupPath=legacyLan ? null : path.join(directory,'CodexRemote-Setup-v'+pkg.version+'-win-x64.exe');
+  if(setupPath)await buildManagerSetup(root,{archive:path.join(directory,filename),manifest,publicKey:signing.publicKey,output:setupPath});
   const manifestPath=path.join(directory,publish ? 'latest.json' : 'candidate-'+version+'.json');
   await fs.writeFile(manifestPath+'.tmp',JSON.stringify(manifest));await fs.rename(manifestPath+'.tmp',manifestPath);
   if(publicBuild)await fs.writeFile(path.join(directory,'update-manifest.json'),JSON.stringify(manifest));
@@ -81,6 +90,7 @@ export async function readRelease(root,dataDir){
 }
 if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const candidate=process.argv.includes('--candidate');
-  const result=await buildRelease(projectRoot,{dataDir:process.env.CODEX_RELAY_DATA_DIR,publish:!candidate,publicBuild:process.argv.includes('--public')});
-  console.log((candidate?'连接器安装包已构建（未发布）：':'连接器安装包已发布：')+result.path+'\nEXE：'+result.setupPath+'\n清单：'+result.manifestPath+'\n版本：'+result.version);
+  const legacyLan=process.argv.includes('--legacy-lan');
+  const result=await buildRelease(projectRoot,{dataDir:process.env.CODEX_RELAY_DATA_DIR,publish:!candidate,publicBuild:process.argv.includes('--public'),legacyLan});
+  console.log((candidate?'连接器安装包已构建（未发布）：':'连接器安装包已发布：')+result.path+(result.setupPath?'\nEXE：'+result.setupPath:'')+'\n清单：'+result.manifestPath+'\n版本：'+result.version);
 }

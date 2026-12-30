@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { projectRoot } from './layout.mjs';
 
 export const terminalRunStates = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'interrupted']);
+export const webAgentModes = new Map([['claude-cli',['review','implement']],['dsh-cli',['review','implement']],['antigravity-cli',['review']]]);
 export const validRunId = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
 export const defaultRunsDirectory = () => process.env.MODEL_DELEGATE_RUNS_DIR || path.join(process.env.CODEX_RELAY_DATA_DIR || path.join(projectRoot, '.relay-data'), 'agent-runs');
 export const insideDirectory = (root, file) => {
@@ -14,10 +15,20 @@ export function readRunJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+const renameDelay=new Int32Array(new SharedArrayBuffer(4));
 export function writeRunJson(file, value) {
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
-  try { fs.renameSync(temporary, file); }
+  try {
+    for(let attempt=0;;attempt++){
+      try{fs.renameSync(temporary,file);break;}
+      catch(error){
+        if(process.platform!=='win32' || !['EPERM','EACCES','EBUSY'].includes(error.code) || attempt===4)throw error;
+        // An HTTP reader or antivirus can briefly hold a status file open.
+        Atomics.wait(renameDelay,0,0,5*2**attempt);
+      }
+    }
+  }
   finally { try { fs.unlinkSync(temporary); } catch {} }
 }
 export function displayText(value, limit = 6000) {
@@ -48,9 +59,10 @@ export class AgentRun {
     this.sequence = 0;
     this.lastFlush = 0;
     this.state = {
-      id, execution: 'claude-cli', model: request.model, alias: request.alias,
+      id, execution: request.execution || 'claude-cli', model: request.model, alias: request.alias,
       cwd: request.cwd, mode: request.mode, effort: request.effort,
-      title: displayText(request.task?.trim().split('\n')[0] || 'CC 任务', 100),
+      title: displayText(request.task?.trim().split('\n')[0] || '执行器任务', 100),
+      projectId: request.projectId || previous?.projectId || null,
       parentRunId: request.parentRunId || null, sourceThreadId: request.sourceThreadId || null,
       state: 'starting', createdAt: previous?.createdAt || Date.now(),
       ownerPid: process.pid, childPid: null, sessionId: request.resumeSessionId || null,
@@ -138,7 +150,7 @@ export class AgentRun {
     // immediate follow-up can race the old worker's lock-file cleanup.
     if (this.sessionLock) { try { if (readRunJson(this.sessionLock)?.runId === this.state.id) fs.unlinkSync(this.sessionLock); } catch {} this.sessionLock = null; }
     this.patch({ state, error: error ? displayText(error) : null, finishedAt: Date.now(), heartbeatAt: Date.now(), activeTools: [] }, true);
-    this.event({ kind: 'finished', state, text: error ? displayText(error) : 'CC 任务已完成。' });
+    this.event({ kind: 'finished', state, text: error ? displayText(error) : '任务已完成。' });
     this.flush(true);
   }
 }
@@ -175,9 +187,9 @@ export class AgentRuns {
       elapsedMs: Math.max(0, (status.finishedAt || now) - status.createdAt)
     };
   }
-  list() {
+  list(projectId) {
     let ids; try { ids = fs.readdirSync(this.directory).filter(validRunId); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-    return ids.map(id => { try { return this.get(id); } catch { return null; } }).filter(Boolean).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
+    return ids.map(id => { try { return this.get(id); } catch { return null; } }).filter(run=>run && (!projectId || run.projectId===projectId)).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
   }
   legacyEvents(id) {
     const file = path.join(this.path(id), 'events.jsonl');
@@ -208,7 +220,7 @@ export class AgentRuns {
     if (status.legacy) for (const event of this.legacyEvents(id)) if (event.file && ['Write', 'Edit'].includes(event.name)) candidates.add(path.resolve(status.cwd, event.file));
     const recorded = new Set([...candidates].map(file => { try { return fs.realpathSync(file); } catch { return file; } }));
     try {
-      for (const entry of fs.readdirSync(root, { withFileTypes: true }).slice(0, 500)) {
+      for (const entry of (status.execution==='claude-cli' ? fs.readdirSync(root, { withFileTypes: true }).slice(0, 500) : [])) {
         if (!entry.isFile() || !artifactTypes.has(path.extname(entry.name).toLowerCase())) continue;
         const file = path.join(root, entry.name), info = fs.statSync(file);
         if (info.mtimeMs >= status.createdAt - 2000 && !['task.txt', 'received.json'].includes(entry.name)) candidates.add(file);

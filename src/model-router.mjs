@@ -291,7 +291,42 @@ function dshPatch(route, reuseCredentials) {
   return `${rows.join('\n')}\n`;
 }
 
-async function runDshAgent(resolved, task, system, mode, signal, cwd) {
+function runHeadless({command,args,cwd,env,timeoutMs,label,input,signal,progress,onOutput}) {
+  signal?.throwIfAborted();
+  return new Promise((resolve,reject)=>{
+    const launch=childLaunch(command);
+    const child=spawn(launch.command,args,{cwd,env,windowsHide:true,shell:launch.shell});
+    let stderr='',failure;
+    const stop=error=>{
+      if(failure)return;
+      failure=error;
+      if(!child.pid || child.exitCode!==null)return;
+      if(process.platform==='win32'){
+        const killer=spawn('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});
+        killer.once('error',()=>child.kill());
+        killer.once('exit',code=>{if(code && child.exitCode===null)child.kill();});
+      }else child.kill('SIGKILL');
+    };
+    const abort=()=>stop(signal.reason);
+    const timer=setTimeout(()=>stop(Object.assign(new Error(`${label} 超过 ${timeoutMs}ms 未完成。`),{code:'timed_out'})),timeoutMs);
+    timer.unref();
+    signal?.addEventListener('abort',abort,{once:true});
+    child.once('spawn',()=>{try{if(signal?.aborted)abort();else progress?.({pid:child.pid});}catch(error){stop(error);}});
+    child.once('error',error=>stop(new Error(`无法启动 ${label}：${error.message}`)));
+    child.stdin.on('error',error=>{if(error.code!=='EPIPE')stop(error);});
+    child.stdout.setEncoding('utf8').on('data',chunk=>{try{if(!failure)onOutput(chunk);}catch(error){stop(error);}});
+    child.stderr.setEncoding('utf8').on('data',chunk=>{stderr=(stderr+chunk).slice(-16_000);});
+    child.once('close',code=>{
+      clearTimeout(timer);signal?.removeEventListener('abort',abort);
+      if(failure)reject(failure);
+      else if(code!==0)reject(new Error(stderr.trim() || `${label} 退出（${code}）。`));
+      else resolve(stderr);
+    });
+    child.stdin.end(input);
+  });
+}
+
+async function runDshAgent(resolved, task, system, mode, signal, cwd, progress) {
   const provider = resolved.provider;
   const command = provider.command || process.env.DSH_COMMAND || 'dsh';
   const profile = provider.profile || 'headless';
@@ -311,63 +346,61 @@ async function runDshAgent(resolved, task, system, mode, signal, cwd) {
     '--profile', profile,
     ...(overlayPath ? ['--patch', overlayPath] : [])
   ];
-  const state = { stdout: '', stderr: '' };
+  let stdout='';
   const timeoutMs = Number.isInteger(provider.timeoutMs) && provider.timeoutMs > 0 ? provider.timeoutMs : 600_000;
   const effectiveCwd = cwd || provider.cwd || defaultWorkingDirectory();
-  return await new Promise((resolve, reject) => {
+  try {
     const childEnv = { ...process.env, ...(provider.env || {}) };
     childEnv.DSH_PERMISSION_MODE = mode === 'implement'
       ? (provider.implementPermissionMode || 'workspace-write')
       : (provider.reviewPermissionMode || 'read-only');
-    const launch = childLaunch(command);
-    const child = spawn(launch.command, args, {
-      cwd: effectiveCwd,
-      env: childEnv,
-      windowsHide: true,
-      shell: launch.shell
-    });
-    let settled = false;
-    const finish = (error, result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      if (overlayDir) void rm(overlayDir, { recursive: true, force: true });
-      if (error) reject(error); else resolve(result);
-    };
-    const abort = () => { child.kill(); finish(new Error('DSH 子代理调用已取消。')); };
-    const timer = setTimeout(() => { child.kill(); finish(new Error(`DSH 子代理超过 ${timeoutMs}ms 未完成。`)); }, timeoutMs);
-    timer.unref?.();
-    signal?.addEventListener('abort', abort, { once: true });
-    child.stdin.end(prompt);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      state.stdout += chunk;
-      if (state.stdout.length > 256_000) state.stdout = state.stdout.slice(-256_000);
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => {
-      state.stderr += chunk;
-      if (state.stderr.length > 16_000) state.stderr = state.stderr.slice(-16_000);
-    });
-    child.on('error', error => finish(new Error(`无法启动 DSH 子代理：${error.message}`)));
-    child.on('close', code => {
-      const text = state.stdout.trim();
-      if (code !== 0) return finish(new Error(state.stderr.trim() || `DSH 子代理退出（${code}）。`));
-      if (!text) return finish(new Error(state.stderr.trim() || 'DSH 子代理没有返回最终答案。'));
-      finish(null, { text, usage: null, rawModel: route ? `${route.provider}/${route.model}` : resolved.id });
-    });
-  });
+    const stderr=await runHeadless({command,args,cwd:effectiveCwd,env:childEnv,timeoutMs,label:'DeepSeek Harness',input:prompt,signal,progress,
+      onOutput:chunk=>{stdout=(stdout+chunk).slice(-256_000);progress?.({state:'responding'});}});
+    const text=stdout.trim();
+    if(!text)throw new Error(stderr.trim() || 'DeepSeek Harness 没有返回最终答案。');
+    return {text,usage:null,rawModel:route ? `${route.provider}/${route.model}` : resolved.id};
+  } finally {if(overlayDir)await rm(overlayDir,{recursive:true,force:true});}
 }
 
-export async function delegateToAgent({ config, model, task, system = '', mode = 'review', cwd, signal, sessionId, effort, runId, parentRunId, sourceThreadId }) {
+async function runAntigravityAgent(resolved,task,system,mode,signal,cwd,progress){
+  if(mode!=='review')throw new Error('Antigravity 目前仅支持规划任务。');
+  const provider=resolved.provider,command=provider.command || 'agy';
+  const args=[...(provider.args || []),'--mode','plan','--disable-slash-commands','--input-format','stream-json','--output-format','stream-json',
+    ...(resolved.id==='default' ? [] : ['--model',resolved.id])];
+  const input=JSON.stringify({event:'user',message:{content:system ? `${system}\n\n${task}` : task}})+'\n';
+  let buffer='',result,rawModel=resolved.id;
+  function parseLine(line){
+    if(!line.trim())return;
+    const event=JSON.parse(line);
+    if(event.event==='init' && event.init?.model)rawModel=event.init.model;
+    if(event.event==='step_update'){
+      const step=event.step_update;
+      if(step?.step_type==='agent_response')progress?.({state:'responding',delta:step.text_delta});
+      if(step?.step_type==='tool')progress?.({state:step.state==='DONE'?'waiting_model':'tools',tool:step.tool_name,stepId:step.step_index});
+    }
+    if(event.event==='result')result=event.result;
+  }
+  await runHeadless({command,args,cwd:cwd || provider.cwd || defaultWorkingDirectory(),env:{...process.env,...provider.env},timeoutMs:provider.timeoutMs || 600_000,
+    label:'Antigravity',input,signal,progress,onOutput:chunk=>{
+      buffer+=chunk;
+      let end;
+      while((end=buffer.indexOf('\n'))>=0){parseLine(buffer.slice(0,end));buffer=buffer.slice(end+1);}
+      if(buffer.length>2_000_000)throw new Error('Antigravity 单条输出超出大小限制。');
+    }});
+  if(buffer)parseLine(buffer);
+  if(result?.status!=='SUCCESS' || typeof result.response!=='string' || !result.response.trim())throw new Error(result?.error || 'Antigravity 没有返回成功的最终结果。');
+  return {text:result.response,usage:result.usage || null,rawModel,sessionId:result.conversation_id || null};
+}
+
+export async function delegateToAgent({ config, model, task, system = '', mode = 'review', cwd, signal, sessionId, effort, runId, parentRunId, sourceThreadId, projectId, progress }) {
   if (typeof task !== 'string' || !task.trim()) throw new Error('task 必须是非空文本。');
   if (task.length > MAX_TASK_CHARS) throw new Error(`task 太长，最多支持 ${MAX_TASK_CHARS} 个字符。`);
   if (!['review', 'implement'].includes(mode)) throw new Error('mode 只能是 review 或 implement。');
   const resolved = resolveModel(config, model);
-  if (resolved.execution === 'claude-cli') return runClaudeAgent({ resolved, task, system, mode, signal, cwd, sessionId, effort, runId, parentRunId, sourceThreadId });
+  if (resolved.execution === 'claude-cli') return runClaudeAgent({ resolved, task, system, mode, signal, cwd, sessionId, effort, runId, parentRunId, sourceThreadId, projectId });
   if (sessionId || effort) throw new Error('session_id 和 effort 当前仅支持 Claude Code 执行器。');
-  if (resolved.execution === 'dsh-cli') return runDshAgent(resolved, task, system, mode, signal, cwd);
+  if (resolved.execution === 'dsh-cli') return runDshAgent(resolved, task, system, mode, signal, cwd, progress);
+  if (resolved.execution === 'antigravity-cli') return runAntigravityAgent(resolved, task, system, mode, signal, cwd, progress);
   if (resolved.execution !== 'codex-cli') throw new Error(`模型“${model}”没有配置为完整编码子代理。`);
   return runCodexAgent(resolved, task, system, mode, signal, cwd);
 }

@@ -65,6 +65,19 @@ test('host spoofing, cross-site origins and forwarded localhost headers cannot b
   assert.equal(isLocalBrowser({...local(),socket:{remoteAddress:'::ffff:127.0.0.1'}}),true);
 });
 
+test('Tailscale local interface IP passes sameOrigin while still requiring pairing and rejecting local/spoofed requests',async t=>{
+  const directory=await mkdtemp(path.join(os.tmpdir(),'relay-access-ts-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const access=new BrowserAccess(directory,{addresses:()=>['192.168.1.10','100.64.0.10']});
+  const tsReq={headers:{host:'100.64.0.10:4317'},socket:{remoteAddress:'100.64.0.20'}};
+  assert.equal(access.sameOrigin(tsReq),true);
+  assert.equal(access.authorized(tsReq),false);
+  assert.equal(isLocalBrowser(tsReq),false);
+  assert.equal(access.sameOrigin({...tsReq,headers:{host:'100.64.0.10:4317',origin:'https://attacker.test'}}),false);
+  assert.equal(access.sameOrigin({...tsReq,headers:{host:'100.64.0.10:4317','sec-fetch-site':'cross-site'}}),false);
+  assert.equal(access.sameOrigin({...tsReq,headers:{host:'100.63.0.1:4317'}}),false);
+});
+
 test('private HTTPS proxy still requires pairing, denies local privileges, and uses secure cookies',async t=>{
   const {access}=await fixture(t);
   const origin='https://relay.example-tail.ts.net';
@@ -143,4 +156,67 @@ test('hybrid public and private HTTPS ports share grants without trusting other 
   const info=access.pairingInfo(4317,false);assert.equal(info.publicUrl,origin+'/');assert.equal(info.privateUrl,privateUrl+'/');
   const cookie=access.pair(proxy(origin),info.code).cookie.split(';')[0];
   assert.equal(access.authorized({...proxy(privateUrl),headers:{...proxy(privateUrl).headers,cookie}}),true);
+});
+
+test('active devices renew their expiry while unused devices lapse, and prune removes only inactive entries',async t=>{
+  const {access,restart,advance}=await fixture(t);
+  const day=24*60*60*1000;
+  const active=access.pair(remote(),access.pairingInfo(4317,true).code,'活跃手机').cookie.split(';')[0];
+  const unused=access.pair(remote(),access.pairingInfo(4317,true).code,'闲置平板').cookie.split(';')[0];
+  const activeDevice=access.deviceFor(remote(active),{touch:false});
+  assert.equal(access.renewal(remote(active),activeDevice),null);
+  advance(2*day);
+  const renewed=access.renewal(remote(active),access.deviceFor(remote(active),{touch:false}));
+  assert.ok(renewed);
+  assert.equal(renewed.split(';')[0],active);
+  assert.match(renewed,/Max-Age=1209600/);
+  advance(13*day);
+  // Active device renewed at day 2 so day 15 is still valid; unused lapsed at day 14.
+  assert.equal(restart().authorized(remote(active)),true);
+  assert.equal(restart().authorized(remote(unused)),false);
+  const revoked=access.pair(remote(),access.pairingInfo(4317,true).code,'待撤销').cookie.split(';')[0];
+  const revokedId=access.deviceFor(remote(revoked),{touch:false}).id;
+  assert.equal(access.revokeDevice(revokedId),true);
+  assert.equal(access.pruneDevices(),2);
+  const remaining=restart().listDevices();
+  assert.deepEqual(remaining.map(device=>device.name),['活跃手机']);
+});
+
+test('Round 51: privacy mode persists from client or pairing code, toggles per device, and reports clear flags',async t=>{
+  const {access,restart}=await fixture(t);
+  assert.equal(access.isPrivacyDevice(local()),false);
+
+  // Client-requested privacy mode at pairing time.
+  const clientCode=access.pairingInfo(4317,true).code;
+  const clientPair=access.pair(remote(),clientCode,'公司电脑 A',{privacyMode:true});
+  assert.equal(clientPair.status,200);
+  assert.equal(clientPair.privacyMode,true);
+  const clientCookie=clientPair.cookie.split(';')[0];
+  assert.equal(access.isPrivacyDevice(remote(clientCookie)),true);
+  assert.equal(access.listDevices().find(d=>d.id===clientPair.deviceId).privacyMode,true);
+
+  // Code-level default privacy mode (keeps code unchanged when rotate=false).
+  const firstInfo=access.pairingInfo(4317,true,{privacyMode:true});
+  assert.equal(firstInfo.privacyMode,true);
+  const updatedInfo=access.pairingInfo(4317,true,{rotate:false,privacyMode:true});
+  assert.equal(updatedInfo.code,firstInfo.code);
+  const codePair=access.pair(remote(),updatedInfo.code,'公司电脑 B');
+  assert.equal(codePair.status,200);
+  assert.equal(codePair.privacyMode,true);
+  const codeCookie=codePair.cookie.split(';')[0];
+
+  // Admin toggles privacy mode off and back on, surviving restart.
+  assert.throws(()=>access.setDevicePrivacy(codePair.deviceId,'yes'));
+  assert.equal(access.setDevicePrivacy('missing-id',true),false);
+  assert.equal(access.setDevicePrivacy(codePair.deviceId,false),true);
+  assert.equal(restart().isPrivacyDevice(remote(codeCookie)),false);
+  assert.equal(access.setDevicePrivacy(codePair.deviceId,true),true);
+  assert.equal(restart().isPrivacyDevice(remote(codeCookie)),true);
+
+  // Revoked privacy device still reports wasPrivacyDevice=true so SSE emits clearData.
+  assert.equal(access.revokeDevice(clientPair.deviceId),true);
+  assert.equal(access.authorized(remote(clientCookie)),false);
+  assert.equal(access.wasPrivacyDevice(remote(clientCookie)),true);
+  assert.match(access.clearCookieFor(remote(clientCookie)),/Max-Age=0/);
+  assert.equal(access.wasPrivacyDevice(local()),false);
 });

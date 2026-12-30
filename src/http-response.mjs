@@ -5,7 +5,7 @@ import { brotliCompress, constants, gzip } from 'node:zlib';
 const brotli = promisify(brotliCompress);
 const compressGzip = promisify(gzip);
 
-function encodingFor(header) {
+export function negotiateEncoding(header) {
   const values = new Map(String(header || '').toLowerCase().split(',').map(part => {
     const [name, ...parameters] = part.trim().split(';');
     const quality = parameters.find(value => value.trim().startsWith('q='));
@@ -31,7 +31,7 @@ export async function sendText(res, status, value, type, { cacheControl, validat
       res.writeHead(304, headers); return res.end();
     }
   }
-  const encoding = body.length >= 1024 ? encodingFor(req.headers['accept-encoding']) : null;
+  const encoding = body.length >= 1024 ? negotiateEncoding(req.headers['accept-encoding']) : null;
   if (encoding) {
     const compressed = encoding === 'br'
       ? await brotli(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } })

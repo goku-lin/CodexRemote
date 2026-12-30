@@ -14,11 +14,33 @@ function publicIPv4(address){
   const [a,b]=parts;
   return a>0 && a<224 && ![10,127].includes(a) && !(a===100 && b>=64 && b<=127) && !(a===169 && b===254) && !(a===172 && b>=16 && b<=31) && !(a===192 && [0,168].includes(b)) && !(a===198 && [18,19].includes(b));
 }
+async function dohAddresses(hostname){
+  const endpoints=[
+    `https://223.5.5.5/resolve?name=${encodeURIComponent(hostname)}&type=A`,
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+    `https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`
+  ];
+  for(const endpoint of endpoints){
+    try{
+      const res=await fetch(endpoint,{headers:{accept:'application/dns-json'},signal:AbortSignal.timeout(3500)});
+      if(!res.ok)continue;
+      const data=await res.json();
+      const ips=(data.Answer || []).filter(entry=>entry?.type===1).map(entry=>entry.data).filter(publicIPv4);
+      if(ips.length)return [...new Set(ips)];
+    }catch{}
+  }
+  return [];
+}
 async function publicAddresses(hostname){
-  // OS DNS resolves our own ts.net name to the tailnet IP and bypasses Funnel.
-  const resolver=new Resolver({timeout:2000,tries:1});
-  resolver.setServers(['1.1.1.1','8.8.8.8']);
-  return resolver.resolve4(hostname);
+  // OS DNS resolves our own ts.net name to the tailnet IP and bypasses Funnel;
+  // local TUN/MagicDNS may also intercept UDP:53, so fall back to DoH when needed.
+  try{
+    const resolver=new Resolver({timeout:2000,tries:1});
+    resolver.setServers(['1.1.1.1','8.8.8.8']);
+    const ips=(await resolver.resolve4(hostname)).filter(publicIPv4);
+    if(ips.length)return ips;
+  }catch{}
+  return dohAddresses(hostname);
 }
 function addressAccess(url,address){
   return new Promise((resolve,reject)=>{
@@ -41,7 +63,8 @@ export async function probeAccess(url,{publicIngress=false,resolve=publicAddress
     if(!pairedAccess(await response.json()))throw new Error('入口没有正确启用配对保护');
     return {state:'ready'};
   }
-  if(!privateOrigin(url) || !new URL(url).hostname.endsWith('.ts.net') || new URL(url).port)throw new Error('公网入口配置无效');
+  const parsed=new URL(url);
+  if(!privateOrigin(url) || !parsed.hostname.endsWith('.ts.net') || ![443,8443,10000].includes(Number(parsed.port || 443)))throw new Error('公网入口配置无效');
   const addresses=[...new Set((await resolve(new URL(url).hostname)).filter(publicIPv4))].slice(0,8);
   if(!addresses.length)throw new Error('未取得公网入口地址，未使用内网结果代替');
   const results=await Promise.allSettled(addresses.map(async address=>{
@@ -57,24 +80,37 @@ export function networkConfig(value){
   const externalOrigin=privateOrigin(value.externalOrigin);
   if(!externalOrigin)throw new Error('外网地址配置无效');
   const url=new URL(externalOrigin);
-  if(!url.hostname.endsWith('.ts.net') || url.port)throw new Error('仅恢复已配置的 Tailscale 入口');
+  const externalPort=Number(url.port || 443);
+  if(!url.hostname.endsWith('.ts.net') || ![443,8443,10000].includes(externalPort))throw new Error('仅恢复已配置的 Tailscale 入口');
   const hybrid=value.accessMode==='hybrid';
-  const privateUrl=hybrid ? privateOrigin(value.privateOrigin) : externalOrigin;
-  if(!privateUrl || new URL(privateUrl).hostname!==url.hostname || hybrid && new URL(privateUrl).port!=='8443')throw new Error('私有入口配置不匹配');
-  return {externalOrigin,privateUrl,hybrid,hostname:url.hostname};
+  let privateUrl=null,privatePort=null;
+  if(hybrid){
+    if(value.privateOrigin){
+      privateUrl=privateOrigin(value.privateOrigin);
+      if(!privateUrl || new URL(privateUrl).hostname!==url.hostname || externalPort!==443 || new URL(privateUrl).port!=='8443')throw new Error('私有入口配置不匹配');
+      privatePort=8443;
+    }else if(externalPort!==443){
+      privateUrl=null;privatePort=null;
+    }else throw new Error('私有入口配置不匹配');
+  }else{
+    privateUrl=externalOrigin;privatePort=null;
+  }
+  return {externalOrigin,privateUrl,hybrid,hostname:url.hostname,externalPort,privatePort};
 }
 
 export function forwardingState(config,network,port){
   const target=`http://127.0.0.1:${port}`;
-  const ports=network.hybrid ? [443,8443] : [443];
+  const extPort=network.externalPort || 443;
+  const ports=network.privatePort ? [extPort,network.privatePort] : [extPort];
   let missing=false;
   for(const tlsPort of ports){
     const web=config.Web?.[network.hostname+':'+tlsPort],tcp=config.TCP?.[tlsPort];
     if(!web && !tcp){missing=true;continue;}
     if(!web || Object.keys(web.Handlers || {}).length!==1 || web.Handlers?.['/']?.Proxy!==target || tcp && tcp.HTTPS!==true)return 'conflict';
     const funnel=Boolean(config.AllowFunnel?.[network.hostname+':'+tlsPort]);
-    if(network.hybrid && tlsPort===443 && !funnel)missing=true;
-    else if(funnel!==(network.hybrid && tlsPort===443))return 'conflict';
+    const wantFunnel=Boolean(network.hybrid && tlsPort===extPort);
+    if(wantFunnel && !funnel)missing=true;
+    else if(funnel!==wantFunnel)return 'conflict';
   }
   return missing ? 'missing' : 'ready';
 }
@@ -85,12 +121,19 @@ export class ServiceHealth {
     const cli=process.env.TAILSCALE_BIN || (platform==='win32' ? path.join(process.env.ProgramFiles || 'C:\\Program Files','Tailscale','tailscale.exe') : 'tailscale');
     this.run=run || (async(args)=> (await execute(cli,args,{windowsHide:true,timeout:15000,maxBuffer:1024*1024})).stdout);
     this.startService=startService || (async()=>{if(platform!=='win32')throw new Error('需要手动启动服务');await execute('powershell.exe',['-NoProfile','-NonInteractive','-Command','Start-Service -Name Tailscale -ErrorAction Stop'],{windowsHide:true,timeout:10000,maxBuffer:65536});});
-    this.setup=async network=>{await execute(process.execPath,[path.join(sourceDir,'private-access.mjs'),...(network.hybrid ? ['--hybrid'] : [])],{cwd:root,env:{...process.env,PORT:String(port),CODEX_RELAY_DATA_DIR:dataDir},windowsHide:true,timeout:30000,maxBuffer:1024*1024});};
+    this.setup=async network=>{
+      if(network.hybrid && !network.privatePort && network.externalPort && network.externalPort!==443){
+        await this.run(['funnel','--bg','--yes',`--https=${network.externalPort}`,`http://127.0.0.1:${this.port}`]);
+        return;
+      }
+      await execute(process.execPath,[path.join(sourceDir,'private-access.mjs'),...(network.hybrid ? ['--hybrid'] : [])],{cwd:root,env:{...process.env,PORT:String(port),CODEX_RELAY_DATA_DIR:dataDir},windowsHide:true,timeout:30000,maxBuffer:1024*1024});
+    };
     this.restartIngress=async network=>{
+      const extPort=network.externalPort || 443;
       const config=JSON.parse(await this.run(['serve','status','--json']));
       if(!network.hybrid || forwardingState(config,network,this.port)!=='ready')throw new Error('入口配置已改变，未重新连接');
-      try{await this.run(['funnel','--https=443','off']);}
-      finally{await this.run(['funnel','--bg','--yes','--https=443',`http://127.0.0.1:${this.port}`]);}
+      try{await this.run(['funnel',`--https=${extPort}`,'off']);}
+      finally{await this.run(['funnel','--bg','--yes',`--https=${extPort}`,`http://127.0.0.1:${this.port}`]);}
     };
     this.report={tailscale:{state:'checking',message:'正在检查连接'},external:{state:'checking',message:'正在检查入口'}};
     this.lastRecovery=-Infinity;this.busy=null;this.stopped=false;

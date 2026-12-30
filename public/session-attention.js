@@ -75,7 +75,7 @@ export class TaskNotices {
         if (this.seen.has(candidate.key)) continue;
         this.seen.add(candidate.key);
         changed=true;
-        if (!baseline && previous) notices.push({...candidate,sessionId:session.id,title:session.title,projectName:session.projectName});
+        if (!baseline && previous) notices.push({...candidate,sessionId:session.id,deviceId:session.deviceId,title:session.title,projectName:session.projectName});
       }
       this.previous.set(session.id,{status:session.status,activeTurnId:session.activeTurnId,completionToken:session.completionToken || previous?.completionToken || null});
     }

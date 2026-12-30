@@ -83,8 +83,16 @@ export class DesktopBridge {
   }
   async answer(command) {
     const text=questionReplyText(command.questions,command.answers);
-    if (this.native.configured) return this.native.send({ ...command, text, input:[{type:'text',text}] });
-    return this.tool('send_message_to_thread',{threadId:command.threadId,hostId:'local',prompt:text});
+    const localImages=(Array.isArray(command.attachments)?command.attachments:[])
+      .filter(att=>att&&typeof att.path==='string'&&att.path.trim())
+      .map(att=>({type:'localImage',path:att.path}));
+    if (this.native.configured) {
+      return this.native.send({ ...command, text, input:[{type:'text',text},...localImages] });
+    }
+    let prompt=text;
+    for (const img of localImages) prompt += `\n<image path="${img.path.replaceAll('\\','/')}"></image>`;
+    if (localImages.length) prompt += '\n请读取以上附图后继续。';
+    return this.tool('send_message_to_thread',{threadId:command.threadId,hostId:'local',prompt});
   }
   disconnect(error) {
     for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }

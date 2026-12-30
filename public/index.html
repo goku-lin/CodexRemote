@@ -4,12 +4,30 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>Codex Relay</title>
-  <meta name="theme-color" content="#171819" />
+  <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/app-icon-192.png" />
   <link rel="icon" type="image/svg+xml" href="/app-icon.svg" />
   <link rel="stylesheet" href="/styles.css" />
+  <script>
+    try {
+      window.__earlyBoot = fetch('/api/bootstrap', { credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; });
+      var __p = new URLSearchParams(location.search);
+      var __sid = __p.get('noticeSession') || __p.get('session') || localStorage.getItem('codex-relay-active-session');
+      if (__sid) {
+        window.__earlyHistory = {
+          id: __sid,
+          promise: fetch('/api/sessions/' + encodeURIComponent(__sid) + '/history?maxTurns=5&sync=1&detail=summary', {
+            credentials: 'same-origin',
+            headers: { 'x-codex-history-detail': 'summary' }
+          }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+        };
+      }
+    } catch (_) {}
+  </script>
   <link rel="modulepreload" href="/app.js" />
   <link rel="modulepreload" href="/dom-sync.js" />
   <link rel="modulepreload" href="/composer-settings.js" />
@@ -21,96 +39,347 @@
   <link rel="modulepreload" href="/usage.js" />
   <link rel="modulepreload" href="/timeline-scroll.js" />
   <link rel="modulepreload" href="/chatgpt-mode.js" />
+  <link rel="modulepreload" href="/project-badge.js" />
+  <link rel="modulepreload" href="/t3-mode.js" />
+  <link rel="modulepreload" href="/t3-timeline.js" />
+  <link rel="modulepreload" href="/t3-chrome.js" />
+  <link rel="modulepreload" href="/t3-sidechat.js" />
+  <link rel="modulepreload" href="/codex-thread-find.js" />
+  <link rel="modulepreload" href="/codex-thread-menu.js" />
+  <link rel="modulepreload" href="/codex-new-thread-palette.js" />
+  <link rel="modulepreload" href="/codex-t3-handoff.js" />
+  <link rel="modulepreload" href="/codex-input-reading.js" />
+  <link rel="modulepreload" href="/codex-snooze.js" />
+  <link rel="modulepreload" href="/codex-quick-switcher.js" />
+  <link rel="modulepreload" href="/codex-multi-device.js" />
+  <link rel="modulepreload" href="/codex-visualize.js" />
 </head>
 <body>
   <div class="app" id="app">
     <aside class="sidebar" id="sidebar">
-      <div class="brand"><span class="mark">C</span><div class="product-switcher"><button class="product-switcher-trigger" id="productSwitcherBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="productSwitcherMenu"><strong id="productModeLabel">Codex</strong><span aria-hidden="true">⌄</span></button><div class="product-switcher-menu hidden" id="productSwitcherMenu" role="menu" aria-label="选择产品"><button type="button" role="menuitemradio" aria-checked="false" data-product-mode="chatgpt"><strong>ChatGPT</strong><small>创建、学习和探索</small></button><button type="button" role="menuitemradio" aria-checked="true" data-product-mode="codex"><strong>Codex</strong><small>构建、调试和发布</small></button></div></div><button class="pane-toggle" id="hideSidebarBtn" type="button" aria-label="隐藏左侧栏" title="隐藏左侧栏">‹</button></div>
-      <section class="chatgpt-sidebar" id="chatgptSidebar" aria-label="ChatGPT 对话列表"><div class="chatgpt-view-heading"><div><strong>ChatGPT</strong><small>通过 Codex 桌面连接</small></div><button class="link-btn" id="refreshChatgptBtn" type="button">刷新</button></div><a class="chatgpt-web-link" href="/remote-browser.html" target="_blank" rel="noopener">打开完整 ChatGPT 网页</a><div class="chatgpt-availability muted" id="chatgptAvailability" role="status"></div><div class="chatgpt-thread-list" id="chatgptThreadList"></div></section>
-      <button class="new-task" id="newTaskBtn">＋ 新建远程任务</button>
-      <a class="external-agents-link" href="/agent-tasks.html" target="_blank" rel="noopener">↗ 外部子代理 <span>CC · DeepSeek</span></a>
-      <div class="session-search-tools" aria-label="查找对话">
-        <div class="session-search-field"><input id="sessionSearch" type="search" maxlength="160" placeholder="搜索标题或项目" aria-label="搜索对话标题或项目" autocomplete="off" spellcheck="false"><button id="resetSessionSearch" class="link-btn hidden" type="button" title="清除搜索与筛选" aria-label="清除搜索与筛选">重置</button><button id="noticeSettingsBtn" class="notice-settings-trigger" type="button" title="提醒设置" aria-label="提醒设置" aria-expanded="false" aria-controls="noticeSettings">⚙</button></div>
-        <div class="session-filters" role="group" aria-label="对话筛选与处理"><button type="button" data-session-filter="all" aria-pressed="true">全部</button><button type="button" data-session-filter="running" aria-pressed="false">运行中</button><button id="attentionBtn" type="button" data-session-filter="waiting" aria-pressed="false" title="查看未读回复、待回答和待审批对话">待处理 <b class="filter-count" id="attentionCount" hidden>0</b></button><button id="nextPendingSidebar" class="next-pending-action" type="button" aria-label="打开下一个待处理对话" title="打开下一个待处理对话" disabled>下一个处理 <span aria-hidden="true">→</span></button></div>
+      <div class="brand">
+        <button class="pane-toggle" id="hideSidebarBtn" type="button" aria-label="隐藏左侧栏" title="隐藏侧栏 (Ctrl+B)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/><path d="m15.5 9.5-2.5 2.5 2.5 2.5"/></svg></button>
+        <div class="mode-tabs" id="modeTabs" role="tablist" aria-label="工作区切换"><button type="button" role="tab" aria-selected="true" data-quick-mode="codex">Codex</button><button type="button" role="tab" aria-selected="false" data-quick-mode="t3">T3<span class="t3-tab-badge hidden" id="t3TabBadge"></span></button></div>
       </div>
-      <div id="noticeSettings" class="notice-settings hidden"><label><input id="noticeSound" type="checkbox">提示音</label><button id="enableNotifications" class="link-btn" type="button">开启系统通知</button><span id="notificationHint" class="muted"></span><div class="background-notifications"><button id="enableBackgroundNotifications" class="link-btn" type="button">开启后台提醒</button><button id="testBackgroundNotification" class="link-btn" type="button" disabled>10 秒后测试</button><span id="backgroundNotificationHint" class="muted" role="status"></span></div></div>
-      <div class="nav-label row-label" id="projectNav"><span>项目与对话</span><button class="link-btn" id="manageProjectsBtn" type="button">管理</button></div>
-      <div id="projectList" class="project-list"></div>
-      <div class="nav-label row-label conversation-label hidden" id="conversationNav"><span id="conversationListTitle">最近对话</span><span class="muted" id="conversationScope" role="status" aria-live="polite"></span></div>
-      <div id="sessionList" class="session-list"></div>
-      <div class="sidebar-footer"><div class="online"><i class="dot" id="sidebarDot"></i><span id="sidebarRunner">等待 Runner 连接</span><button class="link-btn" id="syncBtn" type="button" title="同步项目和对话">同步</button></div><span class="connection-note" id="connectionNote">控制服务连接中…</span><div class="sidebar-settings"><button class="link-btn" id="deviceSettingsBtn" type="button">设备</button><button class="link-btn" id="performanceSettingsBtn" type="button" aria-haspopup="dialog" aria-controls="performanceSettingsModal">性能设置</button><button class="link-btn" id="healthOpenBtn" type="button">连接检查</button></div><button class="usage-history-open" id="historyUsageOpenBtn" type="button" aria-haspopup="dialog" aria-controls="historyUsageModal" title="查看历史累计 token 和各模型用量"><span id="usageTokenSummary">累计 — token</span><span aria-hidden="true">›</span></button><button class="link-btn" id="installAppBtn" type="button" aria-haspopup="dialog" aria-controls="installModal">添加到手机桌面</button><button class="link-btn app-update-check" id="checkAppUpdateBtn" type="button" title="检查网页界面更新，不重启 Codex 或后台">检查更新</button><small id="appUpdateStatus" class="app-update-status" role="status" aria-live="polite" hidden></small><button class="link-btn phone-connect hidden" id="phoneConnectBtn" type="button">连接手机</button></div>
+      <section class="t3-sidebar" id="t3Sidebar" aria-label="T3 多模型对话列表">
+        <div class="sidebar-search-bar t3-search-row">
+          <div class="search-box"><span class="search-glyph" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span><input id="t3SearchInput" type="search" maxlength="160" placeholder="搜索" aria-label="搜索 T3 对话或项目" autocomplete="off" spellcheck="false" /></div>
+          <div class="filter-anchor">
+            <button class="icon-sq-btn" id="t3FilterToggleBtn" type="button" aria-expanded="false" aria-controls="t3FilterDrawer" title="按项目或状态筛选" aria-label="按项目或状态筛选"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M7 12h10M10 18h4"/></svg><i class="filter-active-dot hidden" id="t3FilterDot"></i></button>
+            <div class="project-filter-popover hidden" id="t3FilterDrawer" role="dialog" aria-label="筛选 T3 项目和状态">
+              <div class="pfp-search"><span class="pfp-search-glyph" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span><input id="t3ProjectSearch" type="search" placeholder="搜索项目…" autocomplete="off" /></div>
+              <div class="t3-filters" role="group" aria-label="T3 对话筛选">
+                <button type="button" data-t3-filter="all" aria-pressed="true">全部</button>
+                <button type="button" data-t3-filter="running" aria-pressed="false">运行中</button>
+                <button type="button" data-t3-filter="pending" aria-pressed="false">待审批</button>
+              </div>
+              <div class="t3-provider-filters" id="t3ProviderFilters" role="group" aria-label="按模型来源筛选"></div>
+              <div class="pfp-limit-row" role="group" aria-label="默认显示条数"><span>默认显示</span><div class="pfp-limit-btns"><button type="button" data-sidebar-limit="5">5</button><button type="button" data-sidebar-limit="10">10</button><button type="button" data-sidebar-limit="20">20</button><button type="button" data-sidebar-limit="all">全部</button></div></div>
+              <div class="pfp-divider"></div>
+              <div class="pfp-list" id="t3ProjectPopoverList"></div>
+            </div>
+          </div>
+          <button class="icon-sq-btn" id="t3NewThreadBtn" type="button" title="新建对话" aria-label="新建对话"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg></button>
+        </div>
+        <div class="active-filter-chip hidden" id="t3ActiveFilterChip"></div>
+        <div class="flat-thread-feed t3-thread-list" id="t3ThreadList"></div>
+        <div class="t3-sidebar-footer">
+          <div class="footer-icons">
+            <a class="footer-icon-btn" id="t3FullUiLink" href="http://127.0.0.1:4327/" target="_blank" rel="noopener" title="切到原版 T3 端口网页" aria-label="切到原版 T3 端口网页"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+          </div>
+          <div class="t3-status-row" title="点击刷新 T3 对话列表"><i class="dot offline" id="t3StatusDot"></i><span id="t3StatusLabel">未连接</span></div>
+        </div>
+      </section>
+      <div class="codex-sidebar-body" id="codexSidebarBody">
+        <div class="sidebar-search-bar codex-search-row" aria-label="查找对话">
+          <div class="search-box"><span class="search-glyph" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span><input id="sessionSearch" type="search" maxlength="160" placeholder="搜索" aria-label="搜索对话标题或项目" autocomplete="off" spellcheck="false"><button type="button" class="search-kbd-btn" id="openQuickSwitcherBtn" title="快速切换对话或搜索正文 (Ctrl+K)" aria-label="快速切换对话或搜索正文 (Ctrl+K)"><kbd>Ctrl+K</kbd></button><button id="resetSessionSearch" class="search-clear-btn hidden" type="button" title="清除搜索与筛选" aria-label="清除搜索与筛选">×</button></div>
+          <div class="filter-anchor">
+            <button class="icon-sq-btn" id="codexFilterBtn" type="button" aria-expanded="false" aria-controls="codexFilterPopover" title="按项目或状态筛选" aria-label="按项目或状态筛选"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M7 12h10M10 18h4"/></svg><i class="filter-active-dot hidden" id="codexFilterDot"></i></button>
+            <div class="project-filter-popover hidden" id="codexFilterPopover" role="dialog" aria-label="筛选 Codex 项目和状态">
+              <div class="pfp-search"><span class="pfp-search-glyph" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span><input id="codexProjectSearch" type="search" placeholder="搜索项目…" autocomplete="off" /></div>
+              <div class="session-filters" role="group" aria-label="对话筛选与处理"><button type="button" data-session-filter="all" aria-pressed="true">全部</button><button type="button" data-session-filter="running" aria-pressed="false">运行中</button><button id="attentionBtn" type="button" data-session-filter="waiting" aria-pressed="false" title="查看未读回复、待回答和待审批对话">待处理 <b class="filter-count" id="attentionCount" hidden>0</b></button><button id="nextPendingSidebar" class="next-pending-action" type="button" aria-label="打开下一个待处理对话" title="打开下一个待处理对话" disabled>下一个处理 <span aria-hidden="true">→</span></button></div>
+              <div class="pfp-limit-row" role="group" aria-label="默认显示条数"><span>默认显示</span><div class="pfp-limit-btns"><button type="button" data-sidebar-limit="5">5</button><button type="button" data-sidebar-limit="10">10</button><button type="button" data-sidebar-limit="20">20</button><button type="button" data-sidebar-limit="all">全部</button></div></div>
+              <div class="pfp-divider"></div>
+              <div class="pfp-list" id="codexProjectPopoverList"></div>
+              <div class="pfp-divider"></div>
+              <button class="pfp-footer-btn" id="manageProjectsBtn" type="button">管理 / 排序项目…</button>
+            </div>
+          </div>
+          <button class="icon-sq-btn" id="newTaskBtn" type="button" title="在当前项目新建对话（Shift+点击选择其他项目）" aria-label="新建对话"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg></button>
+        </div>
+        <div class="codex-device-tabs hidden" id="codexDeviceTabs" role="tablist" aria-label="电脑筛选"></div>
+        <div class="active-filter-chip hidden" id="codexActiveFilterChip"></div>
+        <div class="codex-sidebar-scroll" id="codexSidebarScroll">
+          <div class="flat-thread-feed" id="codexFlatFeed"></div>
+          <div class="codex-legacy-lists">
+            <div class="nav-label row-label" id="projectNav"><span>项目与对话</span></div>
+            <div id="projectList" class="project-list"></div>
+            <div class="nav-label row-label conversation-label hidden" id="conversationNav"><span id="conversationListTitle">最近对话</span><span class="muted" id="conversationScope" role="status" aria-live="polite"></span></div>
+            <div id="sessionList" class="session-list"></div>
+          </div>
+        </div>
+        <div class="codex-undo-bar hidden" id="codexUndoBar" role="status" aria-live="polite" aria-hidden="true">
+          <span class="codex-undo-text" id="codexUndoText"></span>
+          <button class="codex-undo-btn" id="codexUndoBtn" type="button">撤销 <kbd>Ctrl+Z</kbd></button>
+        </div>
+        <div class="sidebar-footer">
+          <div class="footer-icons">
+            <button class="footer-icon-btn" id="codexSettingsBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="codexSettingsPopover" title="设置与工具" aria-label="设置与工具"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+            <button class="footer-icon-btn" id="historyUsageOpenBtn" type="button" aria-haspopup="dialog" aria-controls="historyUsageModal" title="历史 token 用量" aria-label="查看历史累计 token 和各模型用量"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" x2="18" y1="20" y2="10"/><line x1="12" x2="12" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="14"/></svg><span class="sr-only" id="usageTokenSummary">累计 — token</span></button>
+            <button class="footer-icon-btn phone-connect hidden" id="phoneConnectBtn" type="button" title="连接手机与设备管理" aria-label="连接手机"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg></button>
+          </div>
+          <button class="footer-status-btn" id="healthOpenBtn" type="button" title="连接检查"><i class="dot" id="sidebarDot"></i><span id="sidebarRunner">等待连接</span></button>
+          <button class="privacy-mode-pill hidden" id="privacyModeBtn" type="button" title="当前为隐私模式（不落盘缓存），点击一键清痕并退出">隐私 · 清痕</button>
+          <div class="codex-settings-popover hidden" id="codexSettingsPopover" role="dialog" aria-label="设置与工具">
+            <span class="connection-note" id="connectionNote">控制服务连接中…</span>
+            <button class="settings-menu-row" id="syncBtn" type="button">手动刷新项目与对话</button>
+            <label class="settings-toggle-row" for="autoLoadImagesToggle"><span>直接显示聊天图片</span><input id="autoLoadImagesToggle" type="checkbox" checked></label>
+            <label class="settings-toggle-row" for="promptSuggestionsToggle"><span>下一步输入建议</span><input id="promptSuggestionsToggle" type="checkbox" checked></label>
+            <label class="settings-toggle-row" for="noticeSoundToggle"><span>完成与审批提示音</span><input id="noticeSoundToggle" type="checkbox" checked></label>
+            <label class="settings-toggle-row" for="codeWrapToggle"><span>代码自动换行</span><input id="codeWrapToggle" type="checkbox"></label>
+            <div class="settings-stepper-row" role="group" aria-label="正文字号"><span class="stepper-label">正文字号</span><div class="settings-stepper-controls"><button type="button" class="stepper-btn" id="proseSizeDecBtn" aria-label="减小正文字号">A-</button><span class="stepper-value" id="proseSizeValue">14px</span><button type="button" class="stepper-btn" id="proseSizeIncBtn" aria-label="增大正文字号">A+</button><button type="button" class="stepper-reset-btn" id="proseSizeResetBtn" aria-label="重置正文字号" title="重置为默认 14px">↺</button></div></div>
+            <div class="settings-stepper-row" role="group" aria-label="代码字号"><span class="stepper-label">代码字号</span><div class="settings-stepper-controls"><button type="button" class="stepper-btn" id="codeSizeDecBtn" aria-label="减小代码字号">A-</button><span class="stepper-value" id="codeSizeValue">12.5px</span><button type="button" class="stepper-btn" id="codeSizeIncBtn" aria-label="增大代码字号">A+</button><button type="button" class="stepper-reset-btn" id="codeSizeResetBtn" aria-label="重置代码字号" title="重置为默认 12.5px">↺</button></div></div>
+            <small class="settings-hint hidden" id="promptSuggestionsHint"></small>
+            <button class="settings-menu-row" id="openConnectorsMenuBtn" type="button">多电脑互联（双模）</button>
+            <button class="settings-menu-row" id="deviceSettingsBtn" type="button">电脑名称与图标</button>
+            <button class="settings-menu-row" id="performanceSettingsBtn" type="button" aria-haspopup="dialog" aria-controls="performanceSettingsModal">性能与预加载</button>
+            <button class="settings-menu-row" id="installAppBtn" type="button" aria-haspopup="dialog" aria-controls="installModal">添加到手机桌面</button>
+            <button id="noticeSettingsBtn" class="settings-menu-row notice-settings-trigger" type="button" title="提醒设置" aria-label="提醒设置" aria-expanded="false" aria-controls="noticeSettings"><span>提醒与后台通知</span><span aria-hidden="true">⌄</span></button>
+            <div id="noticeSettings" class="notice-settings hidden"><label><input id="noticeSound" type="checkbox">提示音</label><button id="enableNotifications" class="link-btn" type="button">开启系统通知</button><span id="notificationHint" class="muted"></span><div class="background-notifications"><button id="enableBackgroundNotifications" class="link-btn" type="button">开启后台提醒</button><button id="testBackgroundNotification" class="link-btn" type="button" disabled>10 秒后测试</button><span id="backgroundNotificationHint" class="muted" role="status"></span></div></div>
+            <button class="settings-menu-row privacy-wipe-row hidden" id="privacyWipeBtn" type="button">一键清痕并退出（隐私模式）</button>
+          </div>
+        </div>
+      </div>
     </aside>
     <div class="resize-handle left-resize" id="leftResize" role="separator" aria-label="调整左侧栏宽度" tabindex="0"></div>
 
     <main class="main">
       <header class="topbar">
-        <div class="topbar-leading"><button class="pane-reveal" id="showSidebarBtn" type="button" aria-label="显示左侧栏" title="显示左侧栏"><span aria-hidden="true">☰</span><b class="sidebar-pending-count" id="sidebarPendingCount" aria-hidden="true" hidden>0</b></button><div class="crumbs"><span class="repo-icon">⌘</span><strong id="repoName">Codex Relay</strong><span>/</span><span id="sessionTitle">选择或新建任务</span></div></div>
-        <div class="top-actions"><button class="top-usage" id="usageOpenBtn" type="button" aria-haspopup="dialog" aria-controls="usageModal" title="查看额度与重置时间"><span id="usageQuotaSummary">额度</span></button><div id="statusPill" class="status-pill"><i class="dot"></i><span>未连接</span></div><button class="stop-task" id="interruptBtn" disabled title="中断当前任务" aria-label="中断当前任务">■</button><button class="pane-reveal" id="showInspectorBtn" type="button" aria-label="显示右侧栏" title="显示右侧栏">▤</button><button class="pane-toggle top-toggle" id="hideInspectorBtn" type="button" aria-label="隐藏右侧栏" title="隐藏右侧栏">›</button></div>
+        <div class="topbar-leading"><button class="pane-reveal" id="showSidebarBtn" type="button" aria-label="显示左侧栏" title="显示左侧栏 (Ctrl+B)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/><path d="m13 9.5 2.5 2.5-2.5 2.5"/></svg><b class="sidebar-pending-count" id="sidebarPendingCount" aria-hidden="true" hidden>0</b></button><div class="crumbs"><span id="repoBadge"></span><strong id="repoName">Codex</strong><span class="crumb-sep">/</span><span id="sessionTitle">选择或新建对话</span></div><div class="t3-topbar-crumbs"><span id="t3ConvBadge"></span><strong id="t3ConvProject">T3</strong><span class="crumb-sep">/</span><span id="t3ConvTitle">选择或新建对话</span><span class="t3-topbar-model hidden" id="t3ConvModel"></span></div></div>
+        <div class="top-actions"><button class="top-usage" id="usageOpenBtn" type="button" aria-haspopup="dialog" aria-controls="usageModal" title="查看额度与重置时间"><span id="usageQuotaSummary">额度</span></button><div id="statusPill" class="status-pill"><i class="dot"></i><span>未连接</span></div><span class="status-pill t3-only hidden" id="t3ConvStatus"></span><a class="t3-top-link t3-only" id="t3ConvFullLink" href="http://127.0.0.1:4327/" target="_blank" rel="noopener" title="切到原版 T3 端口网页">原版 T3 ↗</a><button class="pane-reveal handoff-t3-btn" id="handoffToT3Btn" type="button" hidden aria-label="交给 T3 继续" title="将当前对话交给 T3（Gemini / DeepSeek / Claude）继续"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg></button><button class="pane-reveal sidechat-toggle-btn" id="toggleSideChatBtn" type="button" aria-expanded="false" aria-controls="sideChatPane" aria-label="打开或收起侧聊" title="侧聊 (Side chat)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><b class="sidechat-count-badge hidden" id="sideChatCountBadge">0</b></button><button class="pane-reveal inspector-toggle-btn" id="showInspectorBtn" type="button" aria-expanded="false" aria-controls="inspector" aria-label="对话详情、子代理与侧聊" title="对话详情、子代理与侧聊"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button></div>
       </header>
       <section class="conversation">
         <div id="connectionBanner" class="connection-banner hidden" role="status"></div>
         <div class="session-runtime hidden" id="sessionRuntime" aria-label="Codex 当前状态和设置"><span class="session-runtime-status" id="sessionRuntimeStatus"></span><span class="session-runtime-model" id="sessionRuntimeModel"></span></div>
         <div class="pending-navigation hidden" id="pendingNavigation"><span id="pendingNavigationStatus" role="status" aria-live="polite"></span><div><button class="pending-next" id="nextPendingBtn" type="button">下一个处理 →</button><button class="link-btn hidden" id="exitPendingModeBtn" type="button" aria-label="结束处理巡览">结束巡览</button></div></div>
+        <nav class="timeline-minimap hidden" id="codexMinimap" aria-label="对话回合导航"></nav>
+        <div class="thread-find-bar hidden" id="codexThreadFindBar" role="search" aria-label="在对话内查找">
+          <span class="tf-icon" aria-hidden="true">⌕</span>
+          <input id="codexThreadFindInput" type="search" placeholder="在当前对话中查找…" autocomplete="off" spellcheck="false" aria-label="查找关键词" />
+          <span class="tf-count" id="codexThreadFindCount" aria-live="polite"></span>
+          <button type="button" class="tf-btn" id="codexThreadFindPrevBtn" aria-label="上一个匹配" title="上一个 (Shift+Enter)">↑</button>
+          <button type="button" class="tf-btn" id="codexThreadFindNextBtn" aria-label="下一个匹配" title="下一个 (Enter)">↓</button>
+          <button type="button" class="tf-btn tf-close" id="codexThreadFindCloseBtn" aria-label="关闭查找" title="关闭 (Esc)">×</button>
+        </div>
         <div class="messages" id="messages"><div class="system-row">还没有任务。点击左侧“新建远程任务”开始。</div></div>
-        <div id="approvalSlot"></div>
+        <div class="codex-composer-dock" id="codexComposerDock">
+          <div id="approvalSlot"></div>
         <div id="queuedInputs" class="queued-inputs hidden" aria-label="待发送消息"></div>
         <details class="goal-strip hidden" id="goalStrip"><summary aria-label="展开或收起对话目标"><span aria-hidden="true">◎</span><span id="goalStripStatus"></span><span id="goalStripObjective"></span><span id="goalStripTime" title="桌面记录的目标累计用时"></span><span class="disclosure-arrow" aria-hidden="true">›</span></summary><div class="goal-strip-body"><p id="goalStripDetail"></p><div class="goal-strip-footer"><span id="goalStripUsage"></span><button class="link-btn" id="goalStripManage" type="button" aria-haspopup="dialog">管理目标</button></div><small id="goalStripNotice" class="muted"></small></div></details>
+        <div class="limit-recovery-banner hidden" id="codexLimitBanner" role="status"></div>
         <div class="composer" id="composer">
+          <div class="composer-question-tray hidden" id="composerQuestionTray" aria-label="回答提问"></div>
+          <div class="slash-menu hidden" id="codexSlashMenu" role="listbox" aria-label="快捷指令"></div>
           <div class="attachment-tray" id="attachmentTray"></div>
           <div class="context-chips" id="contextChips" aria-label="下一条消息的技能和引用"></div>
           <div class="composer-size-row"><div class="latest-navigation"><button id="jumpLatestBtn" type="button" title="回到最新" aria-label="回到最新" hidden>回到最新 ↓</button></div><button id="expandComposerBtn" type="button" aria-expanded="false" aria-controls="promptInput" aria-label="展开输入框" title="展开输入框"><span class="composer-expand-icon" aria-hidden="true">⤢</span><span class="composer-expand-label">展开输入框</span></button></div>
-          <textarea id="promptInput" rows="2" placeholder="与 Codex 协作" autocomplete="off"></textarea>
+          <div class="composer-reply-banner hidden" id="composerReplyBanner" aria-label="正在回复"></div>
+          <div class="t3-citation-tray hidden" id="codexCitationTray" aria-label="已保存的引用"></div>
+          <div class="composer-input-wrap">
+            <textarea id="promptInput" rows="1" placeholder="与 Codex 协作" autocomplete="off"></textarea>
+            <div class="composer-ghost-overlay hidden" id="promptSuggestionOverlay" aria-hidden="true"><span class="composer-ghost-text" id="promptSuggestionText"></span><button type="button" tabindex="-1" class="composer-ghost-accept" id="promptSuggestionAcceptBtn" aria-label="使用建议提示词" title="按 Tab 或点击填入建议"><kbd class="composer-ghost-kbd">⇥ Tab</kbd><span class="composer-ghost-arrow" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 5l7 7-7 7"/></svg></span></button></div>
+          </div>
           <div class="composer-toolbar">
-            <button class="attach-btn" id="attachBtn" type="button" aria-label="添加图片" title="添加图片，也可粘贴或拖入">＋</button>
-            <button class="composer-more" id="composerMoreBtn" type="button" aria-label="更多输入工具：技能、目标、权限" title="技能、目标与权限" aria-expanded="false" aria-controls="composerTools">⋯</button>
-            <div class="composer-tools" id="composerTools">
-            <button class="composer-context-btn" id="contextToolsBtn" type="button" aria-haspopup="dialog" title="选择技能、引用对话、文件或应用">Skill / @</button>
-            <button class="composer-context-btn" id="goalToolsBtn" type="button" aria-haspopup="dialog">目标</button>
+            <div class="composer-control composer-plus-wrap">
+              <button class="attach-btn codex-plus-btn" id="codexPlusBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="codexPlusMenu" aria-label="添加图片、技能或目标" title="添加图片、技能或目标"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><i class="plus-goal-dot hidden" id="plusGoalDot" aria-hidden="true"></i></button>
+              <div class="composer-popover codex-plus-menu hidden" id="codexPlusMenu" role="menu" aria-label="添加内容">
+                <button class="plus-menu-row" id="attachBtn" type="button" role="menuitem"><span class="plus-menu-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></span><span class="plus-menu-label">添加图片</span><small>粘贴/拖入</small></button>
+                <button class="plus-menu-row composer-context-btn" id="contextToolsBtn" type="button" role="menuitem" aria-haspopup="dialog" title="选择技能、引用对话、文件或应用">Skill / @ 技能与引用</button>
+                <button class="plus-menu-row composer-context-btn" id="goalToolsBtn" type="button" role="menuitem" aria-haspopup="dialog">目标</button>
+              </div>
+            </div>
             <div class="composer-control permission-control">
-              <button class="permission-trigger" id="permissionBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="permissionMenu"><svg width="16" height="18" viewBox="0 0 18 20" fill="none" aria-hidden="true"><path d="M9 1.5 16 4v6c0 4-3 6.5-7 8.5C5 16.5 2 14 2 10V4L9 1.5Z" stroke="currentColor" stroke-width="1.5"/><path d="M9 5.5v5M9 13v1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span id="permissionLabel">沿用当前权限</span><span class="control-chevron" aria-hidden="true">⌄</span></button>
+              <button class="permission-trigger" id="permissionBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="permissionMenu"><span class="codex-perm-icon" id="permissionBtnIcon" aria-hidden="true"></span><span id="permissionLabel">沿用当前权限</span><span class="control-chevron" aria-hidden="true">⌄</span></button>
               <div class="permission-menu composer-popover hidden" id="permissionMenu" role="menu" aria-label="选择权限"></div>
             </div>
-            </div>
+            <button class="composer-more" id="composerMoreBtn" type="button" hidden aria-hidden="true" tabindex="-1"></button>
+            <div class="composer-tools" id="composerTools" hidden></div>
             <div class="composer-spacer"></div>
             <div class="composer-metrics"><button class="composer-rate usage-trigger" id="usageSpeedSummary" type="button" aria-haspopup="dialog" aria-controls="usageModal" aria-label="查看速度说明">任务均速 —</button><button class="composer-activity usage-trigger" id="composerActivity" type="button" aria-haspopup="dialog" aria-controls="usageModal" aria-label="查看额度和上下文用量">上下文 —</button></div>
             <div class="composer-control model-control">
               <button class="model-trigger" id="modelBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="modelPopover"><span id="modelTriggerLabel">选择模型</span><span class="fast-indicator hidden" id="fastIndicator" aria-label="Fast 模式">⚡</span><span class="control-chevron" aria-hidden="true">⌄</span></button>
               <div class="model-popover composer-popover hidden" id="modelPopover" role="dialog" aria-label="模型和推理强度">
                 <div id="strengthPanel">
-                  <button class="fast-toggle" id="fastModeBtn" type="button" aria-label="Fast 模式" aria-pressed="false" aria-describedby="fastModeHint"><svg width="18" height="20" viewBox="0 0 20 22" fill="none" aria-hidden="true"><path d="m11.5 1-9 12h7L8.5 21l9-12h-7l1-8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></button>
+                  <button class="fast-toggle" id="fastModeBtn" type="button" aria-label="Fast 模式" aria-pressed="false" aria-describedby="fastModeHint"><svg width="16" height="17" viewBox="0 0 20 22" fill="none" aria-hidden="true"><path d="m11.5 1-9 12h7L8.5 21l9-12h-7l1-8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
                   <span class="fast-mode-hint" id="fastModeHint" role="tooltip"></span>
-                  <button class="settings-reset" id="resetModelBtn" type="button" aria-label="恢复当前模型和默认强度" title="恢复当前模型和默认强度">↶</button>
+                  <button class="settings-reset" id="resetModelBtn" type="button" aria-label="恢复当前模型和默认强度" title="恢复当前模型和默认强度"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6L16.5 7.2V3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.5 7.2h-3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
                   <strong class="strength-title" id="strengthLabel"></strong>
                   <button class="model-name" id="modelListBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="modelOptions"><span id="modelLabel"></span><span aria-hidden="true">›</span></button>
-                  <div class="effort-slider"><div class="effort-dots" id="effortDots" aria-hidden="true"></div><input id="effortSlider" type="range" min="0" max="5" step="1" aria-label="推理强度"></div>
+                  <p class="effort-quota-hint hidden" id="effortQuotaHint">使用额度消耗更快</p>
+                  <div class="effort-bar-row" id="effortBarRow">
+                    <div class="effort-slider" id="effortSliderWrap">
+                      <div class="effort-track-fill" id="effortTrackFill" aria-hidden="true"><div class="effort-fx-host" id="effortFxHost" aria-hidden="true"></div></div>
+                      <div class="effort-dots" id="effortDots" aria-hidden="true"></div>
+                      <input id="effortSlider" type="range" min="0" max="5" step="1" aria-label="推理强度">
+                    </div>
+                    <button class="persistent-toggle hidden" id="persistentEffortBtn" type="button" aria-label="Persistent 持久模式" aria-pressed="false" title="Persistent（深度持续思考）">∞</button>
+                  </div>
                   <small class="fast-native-note hidden" id="fastNativeNote">恢复桌面原生连接后可切换 Fast</small>
                 </div>
-                  <div class="hidden" id="modelPanel"><div class="model-panel-head"><button class="model-back" id="modelBackBtn" type="button">‹ 模型与强度</button><button class="link-btn" id="manageModelsBtn" type="button">管理可选模型</button></div><div id="modelOptions" class="model-options" role="menu" aria-label="选择模型"></div></div>
+                <div class="hidden" id="modelPanel"><div class="model-panel-head"><button class="model-back" id="modelBackBtn" type="button">‹ 模型与强度</button><button class="link-btn" id="manageModelsBtn" type="button">管理可选模型</button></div><div class="model-search-box"><span aria-hidden="true">⌕</span><input id="codexModelSearch" type="search" placeholder="搜索模型…" autocomplete="off" aria-label="搜索 Codex 模型"></div><div id="modelOptions" class="model-options" role="menu" aria-label="选择模型"></div></div>
               </div>
             </div>
-            <button class="send-btn" id="sendBtn" aria-label="发送消息" title="发送">↑</button>
+            <button class="composer-q-prev-btn hidden" id="composerQuestionPrevBtn" type="button" aria-label="上一题">‹ 上一题</button>
+            <button class="composer-q-submit-btn hidden" id="composerQuestionSubmitBtn" type="button">提交回答</button>
+            <button class="stop-task composer-stop-btn" id="interruptBtn" type="button" disabled title="中断当前任务" aria-label="中断当前任务"><svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg></button>
+            <button class="send-btn" id="sendBtn" aria-label="发送消息" title="发送"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
           </div>
           <select id="permissionSelect" hidden></select><select id="modelSelect" hidden></select><select id="effortSelect" hidden></select>
           <div id="sendStatus" class="send-status" role="status"></div><div id="sendStatusActions" class="send-status-actions hidden"><button id="checkSendBtn" class="link-btn" type="button">重新检查</button><button id="releaseSendBtn" class="link-btn hidden" type="button">我已核对未发送，允许重试</button></div><div id="composeError" class="compose-error" role="status"></div><input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
         </div>
+        </div>
+        <div class="codex-drop-overlay hidden" id="codexDropOverlay" aria-hidden="true">
+          <div class="codex-drop-pill" role="status">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+            <span>松手添加图片附件</span>
+          </div>
+        </div>
       </section>
-      <section class="chatgpt-view hidden" id="chatgptView" aria-label="ChatGPT 对话">
-        <section class="chatgpt-conversation">
-          <header class="chatgpt-conversation-heading"><div><strong id="chatgptConversationTitle">选择一个 ChatGPT 对话</strong><small id="chatgptConversationStatus"></small></div></header>
-          <div class="chatgpt-messages" id="chatgptMessages"><div class="chatgpt-empty">从左侧选择一个 ChatGPT 对话。</div></div>
-          <form class="chatgpt-composer" id="chatgptComposer"><textarea id="chatgptPromptInput" rows="2" placeholder="和 ChatGPT 对话…" autocomplete="off"></textarea><button class="btn primary" id="chatgptSendBtn" type="submit">发送</button></form>
-          <p class="chatgpt-error" id="chatgptError" role="status"></p>
-        </section>
+      <section class="t3-view hidden" id="t3View" aria-label="T3 多模型对话">
+        <div class="connection-banner hidden" id="t3Banner" role="status"></div>
+        <div class="t3-messages-wrap">
+          <nav class="timeline-minimap hidden" id="t3Minimap" aria-label="对话回合导航"></nav>
+          <div class="messages t3-messages" id="t3Messages"><div class="t3-welcome"><strong>选择或新建 T3 对话</strong><p class="muted">点击左侧任意项目旁的 ＋，或直接点击右上角开始。</p></div></div>
+          <button class="t3-jump-latest" id="t3JumpLatestBtn" type="button" hidden>回到最新 ↓</button>
+        </div>
+        <div class="t3-requests-slot" id="t3RequestsSlot"></div>
+        <div class="t3-composer-shell">
+          <div class="limit-recovery-banner hidden" id="t3LimitBanner" role="status"></div>
+          <form class="composer t3-composer" id="t3Composer">
+            <div class="slash-menu hidden" id="t3SlashMenu" role="listbox" aria-label="快捷指令"></div>
+            <div class="attachment-tray t3-attachment-tray" id="t3AttachmentTray"></div>
+            <div class="t3-new-project-bar hidden" id="t3NewProjectBar"><span class="muted">发送到项目</span><select id="t3NewProjectSelect" aria-label="选择目标项目"></select></div>
+            <div class="t3-citation-tray hidden" id="t3CitationTray" aria-label="已保存的引用"></div>
+            <textarea id="t3PromptInput" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行…" autocomplete="off"></textarea>
+            <div class="t3-composer-toolbar">
+              <button class="attach-btn t3-attach-btn" id="t3AttachBtn" type="button" aria-label="添加图片" title="添加图片，也可直接粘贴"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <span class="t3-plan-badge hidden" id="t3PlanBadge">规划</span>
+              <div class="composer-spacer"></div>
+              <div class="composer-control t3-picker-wrap">
+                <button class="t3-pill-trigger subtle t3-mode-trigger" id="t3ModeBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="t3ModePopover"><span class="t3-mode-icon" id="t3ModeBtnIcon" aria-hidden="true"></span><span id="t3ModeBtnLabel">完全访问</span><span class="control-chevron" aria-hidden="true">⌄</span></button>
+                <div class="composer-popover t3-mode-popover hidden" id="t3ModePopover" role="menu" aria-label="权限与对话模式">
+                  <div class="t3-popover-section-label">权限</div>
+                  <div class="t3-perm-segmented" id="t3ModeRuntimeOptions" role="radiogroup" aria-label="权限模式"></div>
+                  <div class="t3-perm-summary">
+                    <strong id="t3ModeActiveTitle">完全访问</strong>
+                    <small id="t3ModeActiveDesc">允许执行命令和编辑，无需确认。</small>
+                  </div>
+                  <div class="t3-popover-divider"></div>
+                  <button type="button" class="t3-plan-row" id="t3PlanModeBtn" aria-pressed="false"><span>规划模式 (Plan)</span><i class="t3-switch" aria-hidden="true"></i></button>
+                </div>
+              </div>
+              <div class="composer-control t3-picker-wrap">
+                <button class="t3-pill-trigger t3-model-trigger" id="t3ModelBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="t3ModelPopover"><span class="t3-model-btn-icon" id="t3ModelBtnIcon" aria-hidden="true"></span><span id="t3ModelBtnLabel">选择模型</span><span class="fast-indicator hidden" id="t3FastIndicator" aria-label="Fast 模式">⚡</span></button>
+                <div class="composer-popover t3-model-popover hidden" id="t3ModelPopover" role="dialog" aria-label="选择模型与思考强度">
+                  <div class="t3-mp-rail" id="t3PopoverProviders" role="tablist" aria-label="模型提供商"></div>
+                  <div class="t3-mp-center">
+                    <div class="t3-mp-search">
+                      <span aria-hidden="true">⌕</span>
+                      <input id="t3ModelSearch" type="search" placeholder="搜索模型..." autocomplete="off" aria-label="搜索 T3 模型" />
+                    </div>
+                    <div class="t3-popover-models" id="t3PopoverModels"></div>
+                  </div>
+                  <div class="t3-mp-effort" id="t3PopoverEffort">
+                    <div class="t3-mp-effort-head">
+                      <span class="t3-popover-effort-label" id="t3PopoverEffortLabel">推理强度</span>
+                      <span class="t3-mp-effort-model" id="t3PopoverEffortModel"></span>
+                    </div>
+                    <div class="t3-mp-effort-body" id="t3PopoverEffortOptions"></div>
+                  </div>
+                </div>
+              </div>
+              <button class="t3-steer-pill" id="t3SteerBtn" type="button" hidden title="立即插话引导当前任务">插话</button>
+              <button class="stop-task composer-stop-btn" id="t3StopBtn" type="button" disabled title="停止当前回复" aria-label="停止当前回复"><svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg></button>
+              <button class="send-btn" id="t3SendBtn" type="submit" aria-label="发送消息" title="发送"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+            </div>
+            <input type="file" id="t3ImageInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+            <div class="compose-error" id="t3ComposerError" role="status"></div>
+          </form>
+        </div>
       </section>
     </main>
+    <div class="resize-handle sidechat-resize hidden" id="sideChatResize" role="separator" aria-label="调整侧聊宽度" tabindex="0"></div>
+    <aside class="sidechat-pane hidden" id="sideChatPane" aria-label="侧聊面板">
+      <div class="sc-tabbar">
+        <div class="sc-tabs-scroll" id="sideChatTabs" role="tablist" aria-label="侧聊标签"></div>
+        <button type="button" class="sc-icon-btn" id="sideChatAddTabBtn" title="新建侧聊" aria-label="新建侧聊">＋</button>
+        <div class="sc-tabbar-spacer"></div>
+        <button type="button" class="sc-icon-btn" id="sideChatPopoutBtn" title="在主窗口打开" aria-label="在主窗口打开" disabled><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
+        <button type="button" class="sc-icon-btn" id="sideChatCloseTopBtn" title="收起侧聊" aria-label="收起侧聊">×</button>
+      </div>
+      <div class="sc-subhead">
+        <h2 id="sideChatTitle">Side chat</h2>
+        <button type="button" class="sc-add-main-btn" id="sideChatAddToMainBtn" disabled title="发送第一条消息后可添加到主对话">添加到聊天</button>
+        <button type="button" class="sc-icon-btn" id="sideChatDeleteBtn" title="删除侧聊" aria-label="删除侧聊"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button>
+        <button type="button" class="sc-icon-btn" id="sideChatCloseBtn" title="关闭侧聊" aria-label="关闭侧聊">×</button>
+      </div>
+      <div class="messages sc-messages" id="sideChatMessages"></div>
+      <div class="sc-composer-wrap">
+        <div class="sc-composer">
+          <div class="t3-citation-tray hidden" id="sideChatCitationTray" aria-label="侧聊引用"></div>
+          <div class="attachment-tray" id="sideChatAttachmentTray"></div>
+          <textarea id="sideChatInput" rows="1" placeholder="在侧聊中提问…" autocomplete="off"></textarea>
+          <div class="sc-composer-toolbar">
+            <button type="button" class="attach-btn sc-attach-btn" id="sideChatAttachBtn" aria-label="添加图片" title="添加图片或直接粘贴"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <input type="file" id="sideChatImageInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+            <span class="sc-model-pill" id="sideChatModelLabel"></span>
+            <div class="composer-spacer"></div>
+            <button type="button" class="stop-task composer-stop-btn" id="sideChatStopBtn" hidden title="停止侧聊回复" aria-label="停止侧聊回复"><svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg></button>
+            <button type="button" class="send-btn sc-send-btn" id="sideChatSendBtn" disabled aria-label="发送" title="发送"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+          </div>
+          <div class="compose-error" id="sideChatError" role="status"></div>
+        </div>
+      </div>
+    </aside>
     <div class="resize-handle right-resize" id="rightResize" role="separator" aria-label="调整右侧栏宽度" tabindex="0"></div>
 
-    <aside class="inspector" id="inspector">
-      <section class="inspector-section"><div class="inspector-heading"><h2>任务上下文</h2><button class="pane-toggle" id="inspectorSectionToggle" type="button" aria-label="折叠任务上下文">−</button></div><div class="kv"><div class="kv-row"><span>设备</span><strong id="contextDevice">—</strong></div><div class="kv-row"><span>工作目录</span><strong id="contextCwd">—</strong></div><div class="kv-row"><span>模型</span><strong id="contextModel">—</strong></div><div class="kv-row"><span>线程</span><strong id="contextThread">—</strong></div></div></section>
-      <section class="inspector-section"><h2>计划</h2><div id="planList" class="plan-list"><div class="muted">等待 Codex 提供计划</div></div></section>
-      <section class="inspector-section"><h2>变更文件</h2><div id="fileList"><div class="muted">尚未收到文件变更</div></div><button class="btn" id="diffBtn" style="width:100%;margin-top:7px" disabled>查看完整 diff</button></section>
-      <section class="inspector-section"><h2>检查</h2><div id="checks"><div class="check pending"><i>•</i><span>等待任务开始</span></div></div></section>
-      <p class="prototype-note">本地 Runner 运行 Codex app-server，并把 JSON-RPC 事件转成浏览器可审阅的对话流。远程设备通过出站 SSE 连接加入。</p>
+    <aside class="inspector" id="inspector" role="dialog" aria-label="对话详情与关系">
+      <section class="inspector-section inspector-ws">
+        <div class="inspector-card-head">
+          <div class="inspector-host-row"><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><strong id="contextDevice">—</strong></div>
+        </div>
+        <div class="inspector-meta-row" title="工作目录"><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span><strong id="contextCwd">—</strong></div>
+        <div class="inspector-meta-row" id="inspectorModelRow"><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M6.3 6.3l2.1 2.1m7.2 7.2 2.1 2.1m0-11.4-2.1 2.1m-7.2 7.2-2.1 2.1"/></svg></span><strong id="contextModel">—</strong></div>
+        <strong id="contextThread" hidden>—</strong>
+        <div class="inspector-divider" aria-hidden="true"></div>
+        <div class="inspector-meta-row inspector-branch-row" id="inspectorBranchRow"><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5c0 4-6 3-12 7"/></svg></span><strong id="inspectorBranch">—</strong></div>
+        <details class="inspector-sub-details" id="inspectorChangesDetails">
+          <summary><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M12 11v4M10 13h4M10 18h4"/></svg></span><span class="inspector-changes-label">更改</span><span id="inspectorChangesCount" class="inspector-changes-sub"></span><span id="inspectorDiffStats" class="inspector-diff-stats"></span></summary>
+          <div id="fileList"><div class="muted">尚未收到文件变更</div></div>
+          <button class="btn inspector-diff-btn" id="diffBtn" disabled>查看完整 diff</button>
+        </details>
+        <details class="inspector-sub-details" id="inspectorPlanDetails" hidden>
+          <summary><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg></span><span>执行计划</span></summary>
+          <div id="planList" class="plan-list"><div class="muted">等待计划</div></div>
+        </details>
+      </section>
+      <section class="inspector-section inspector-relations">
+        <div class="inspector-heading"><h2>会话关系</h2></div>
+        <button class="rel-parent-btn" id="inspectorParentRow" type="button" hidden><span aria-hidden="true">←</span><span id="inspectorParentTitle">返回主对话</span></button>
+        <button class="rel-accordion-btn" id="inspectorSubagentsToggle" type="button" aria-expanded="false" aria-controls="inspectorSubagentsList">
+          <span class="rel-accordion-left"><span class="inspector-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9.5 16.5h5"/></svg></span><span>之前的智能体</span></span>
+          <span class="rel-accordion-right"><b id="inspectorSubagentsCount">0</b><i class="rel-chevron" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></i></span>
+        </button>
+        <div class="rel-subagents-list" id="inspectorSubagentsList" hidden></div>
+      </section>
+      <section class="inspector-section inspector-sidechats" id="inspectorSidechatsSection">
+        <div class="inspector-heading">
+          <h2>侧聊</h2>
+          <button class="link-btn rel-new-sidechat" id="inspectorNewSidechatBtn" type="button" hidden>＋ 新建</button>
+        </div>
+        <div class="rel-sidechats-list" id="inspectorSidechatsList"><div class="muted rel-empty">暂无侧聊</div></div>
+      </section>
+      <div id="checks" hidden></div>
     </aside>
   </div>
   <div id="taskNotices" class="task-notices" aria-live="polite" aria-label="任务提醒"></div>
@@ -120,8 +389,8 @@
     <form class="modal-card" id="pairingForm"><div class="modal-head"><h2 id="pairingTitle">连接到电脑</h2></div>
       <p class="muted">在电脑本机的 Relay 左下角点击“连接手机”，取得配对码。首次授权后，此浏览器可以记住连接 14 天。</p>
       <label class="field-label" for="pairingCodeInput">8 位配对码<input id="pairingCodeInput" type="text" inputmode="numeric" pattern="[0-9 ]{8,9}" maxlength="9" autocomplete="one-time-code" required placeholder="0000 0000"></label>
-      <label class="field-label" for="pairingComputerName">Codex 电脑名称（可选）<input id="pairingComputerName" type="text" maxlength="80" autocomplete="off" placeholder="例如：家里电脑、办公室电脑"></label>
-      <details><summary class="muted">浏览器授权备注（可选）</summary><label class="field-label" for="pairingDeviceName">手机或浏览器备注<input id="pairingDeviceName" type="text" maxlength="80" autocomplete="off" placeholder="例如：我的手机"></label></details>
+      <label class="field-label" for="pairingDeviceName">当前设备 / 浏览器名称（可选）<input id="pairingDeviceName" type="text" maxlength="80" autocomplete="off" placeholder="例如：我的手机、公司电脑"></label>
+      <label class="pairing-privacy-row" for="pairingPrivacyMode"><input id="pairingPrivacyMode" type="checkbox"><span><strong>隐私模式</strong>（公司 / 公共电脑，不落盘缓存并启用一键清痕）</span></label>
       <button class="btn primary pairing-submit" id="pairingSubmitBtn" type="submit">连接</button><button class="link-btn" id="pairingComputerEntriesBtn" type="button">选择其他电脑入口</button><div class="modal-error" id="pairingError" role="alert"></div>
     </form>
   </div>
@@ -131,11 +400,12 @@
       <label class="field-label" for="phoneAddress"><span id="phoneAddressLabel">手机访问地址</span><input id="phoneAddress" type="text" readonly></label>
       <div class="field-label hidden" id="privateAddressField"><label for="privateAddress">Tailscale 私有地址（已安装的设备）</label><div class="access-address"><input id="privateAddress" type="text" readonly><button class="btn" id="copyPrivateAddressBtn" type="button">复制</button></div></div>
       <div class="phone-code" id="phoneCode"></div><p class="muted" id="phoneExpiry"></p>
+      <label class="pairing-privacy-row phone-code-privacy" for="phoneCodePrivacyMode"><input id="phoneCodePrivacyMode" type="checkbox"><span>本次配对默认启用隐私模式（不落盘缓存 + 一键清痕）</span></label>
       <div class="modal-actions"><button class="btn" id="refreshPhoneBtn" type="button">更换配对码</button><button class="btn primary" id="copyPhoneAddressBtn" type="button">复制地址</button></div>
-      <section class="browser-devices"><div class="access-section-head"><h3>局域网访问</h3><button class="btn" id="toggleLanBtn" type="button">开启局域网</button></div><p class="muted" id="lanStatus"></p><div class="field-label hidden" id="lanAddressField"><label for="lanAddress">同一 Wi-Fi 地址</label><div class="access-address"><input id="lanAddress" type="text" readonly><button class="btn" id="copyLanAddressBtn" type="button">复制</button></div></div></section>
+      <section class="browser-devices"><div class="access-section-head"><h3>局域网访问</h3><div class="action-row"><button class="btn" id="retryLanBtn" type="button" hidden>重试开启</button><button class="btn" id="toggleLanBtn" type="button">开启局域网</button></div></div><p class="muted" id="lanStatus"></p><div class="field-label hidden" id="lanAddressField"><label for="lanAddress">同一 Wi-Fi 地址</label><div class="access-address"><input id="lanAddress" type="text" readonly><button class="btn" id="copyLanAddressBtn" type="button">复制</button></div></div></section>
       <section class="browser-devices"><div class="access-section-head"><h3>已配对的浏览器</h3><button class="btn" id="refreshBrowserDevicesBtn" type="button">刷新列表</button></div>
         <p class="muted">撤销后立即断开实时连接，需要新的配对码才能再次访问。同一设备的不同浏览器分别授权。</p>
-        <div id="browserDeviceList"></div><button class="btn danger" id="revokeAllDevicesBtn" type="button">撤销全部设备并作废当前配对码</button>
+        <div id="browserDeviceList"></div><div class="action-row"><button class="btn" id="pruneDevicesBtn" type="button" hidden>清理已撤销/过期记录</button><button class="btn danger" id="revokeAllDevicesBtn" type="button">撤销全部设备并作废当前配对码</button></div>
       </section>
       <div class="modal-error" id="phoneError" role="alert"></div>
     </div>
@@ -143,10 +413,57 @@
   <div class="modal hidden" id="projectModal" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle"><div class="modal-card project-management-card"><div class="modal-head"><h2 id="projectModalTitle">管理项目</h2><button class="icon-btn" id="closeProjectsBtn" aria-label="关闭项目管理">×</button></div><p class="muted" id="projectSortHint">勾选显示项目，拖动右侧手柄排序；手机长按手柄后拖动，键盘可用上下方向键。点击保存后生效。</p><div id="projectChoices" class="project-choices" role="list" aria-label="项目显示和排序"></div><p id="projectSortStatus" class="project-sort-status" role="status" aria-live="polite"></p><div class="modal-actions"><button class="btn" id="cancelProjectsBtn">取消</button><button class="btn primary" id="saveProjectsBtn">保存</button></div><div id="projectError" class="modal-error"></div></div></div>
   <div class="modal hidden" id="deviceSettingsModal" role="dialog" aria-modal="true" aria-labelledby="deviceSettingsTitle"><form class="modal-card" id="deviceSettingsForm"><div class="modal-head"><h2 id="deviceSettingsTitle">Codex 电脑</h2><button class="icon-btn" id="closeDeviceSettingsBtn" type="button" aria-label="关闭设备设置">×</button></div><label class="field-label" for="computerNameInput">电脑名称<input id="computerNameInput" maxlength="80" required placeholder="例如：家里电脑、办公室电脑" autocomplete="off"></label><p class="muted">名称保存后，各浏览器连接这台电脑时都会显示。</p><div class="computer-icon-field" id="computerIconField"><label class="field-label" for="computerIconTheme">手机桌面图标<select id="computerIconTheme"><option value="auto">自动识别</option></select></label><img id="computerIconPreview" src="/app-icon-desktop-icon.svg" alt="当前应用图标预览" width="72" height="72"><small id="computerIconHelp" class="muted"></small></div><p class="muted" id="computerIdentity"></p><div class="modal-actions"><button class="btn" id="cancelDeviceSettingsBtn" type="button">取消</button><button class="btn primary" id="saveDeviceSettingsBtn" type="submit">保存设置</button></div><div class="modal-error" id="deviceSettingsError" role="status"></div><details class="device-more-options"><summary>更多连接选项</summary><div class="action-row"><button class="btn" id="computerEntriesBtn" type="button">电脑入口</button><button class="btn" id="addComputerBtn" type="button">安装其他电脑</button></div></details></form></div>
   <div class="modal hidden" id="usageModal" role="dialog" aria-modal="true" aria-labelledby="usageTitle"><div class="modal-card usage-card"><div class="modal-head"><h2 id="usageTitle">额度与上下文用量</h2><button class="icon-btn" id="closeUsageBtn" type="button" aria-label="关闭用量面板">×</button></div><div id="usageContent"></div><div class="modal-actions"><button class="btn" id="refreshUsageBtn" type="button">刷新用量</button></div><div class="modal-error" id="usageError" role="status"></div></div></div>
-  <div class="modal hidden" id="historyUsageModal" role="dialog" aria-modal="true" aria-labelledby="historyUsageTitle"><div class="modal-card usage-card history-usage-card"><div class="modal-head"><h2 id="historyUsageTitle">历史 token 用量</h2><button class="icon-btn" id="closeHistoryUsageBtn" type="button" aria-label="关闭历史用量">×</button></div><form id="historyUsageFilters" class="usage-filters" novalidate><label class="field-label" for="historyUsagePreset">统计时间<select id="historyUsagePreset"><option value="month" selected>最近一个月（30 天）</option><option value="week">最近一周（7 天）</option><option value="today">今日</option><option value="all">全部历史</option><option value="custom">自定义时间</option></select></label><div id="historyUsageCustom" class="usage-custom-range" hidden><label class="field-label" for="historyUsageStart">开始日期<input id="historyUsageStart" type="date" min="1971-01-01" required></label><label class="field-label" for="historyUsageEnd">结束日期<input id="historyUsageEnd" type="date" min="1971-01-01" required></label><button class="btn" type="submit">应用</button></div><p id="historyUsageRangeError" class="compose-error" role="alert"></p></form><div id="historyUsageContent"></div><div class="modal-actions"><button class="btn" id="refreshHistoryUsageBtn" type="button">刷新历史统计</button></div></div></div>
+  <div class="modal hidden" id="historyUsageModal" role="dialog" aria-modal="true" aria-labelledby="historyUsageTitle">
+    <div class="modal-card usage-card history-usage-card">
+      <header class="t3u-header">
+        <div class="t3u-crumb">
+          <h2 id="historyUsageTitle">用量</h2>
+          <span class="t3u-crumb-sep" aria-hidden="true">/</span>
+          <span id="historyUsageDeviceName" class="t3u-crumb-device">当前电脑</span>
+          <span id="historyUsagePeriodSpan" class="t3u-header-range"></span>
+        </div>
+        <div class="t3u-toolbar">
+          <div class="t3u-segmented t3u-period-group" role="group" aria-label="统计时间范围">
+            <button type="button" class="t3u-seg-btn" data-usage-preset="today" aria-pressed="false">24小时</button>
+            <button type="button" class="t3u-seg-btn" data-usage-preset="week" aria-pressed="false">7 天</button>
+            <button type="button" class="t3u-seg-btn is-active" data-usage-preset="month" aria-pressed="true">30 天</button>
+            <button type="button" class="t3u-seg-btn" data-usage-preset="all" aria-pressed="false">全部</button>
+            <button type="button" class="t3u-seg-btn" data-usage-preset="custom" aria-pressed="false">自定义</button>
+          </div>
+          <div class="t3u-segmented t3u-metric-group" role="group" aria-label="用量视图">
+            <button type="button" class="t3u-seg-btn is-active" aria-pressed="true">Token</button>
+            <button type="button" class="t3u-seg-btn" id="historySwitchToQuotaBtn" aria-pressed="false">额度</button>
+          </div>
+          <button class="t3u-icon-btn" id="refreshHistoryUsageBtn" type="button" title="刷新历史统计" aria-label="刷新历史统计"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
+          <button class="t3u-icon-btn" id="closeHistoryUsageBtn" type="button" title="关闭" aria-label="关闭历史用量"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+      </header>
+      <form id="historyUsageFilters" class="usage-filters t3u-custom-bar" novalidate>
+        <select id="historyUsagePreset" class="sr-only" aria-hidden="true" tabindex="-1">
+          <option value="month" selected>最近一个月（30 天）</option>
+          <option value="week">最近一周（7 天）</option>
+          <option value="today">今日</option>
+          <option value="all">全部历史</option>
+          <option value="custom">自定义时间</option>
+        </select>
+        <div id="historyUsageCustom" class="usage-custom-range t3u-custom-range" hidden>
+          <label class="field-label" for="historyUsageStart">开始日期<input id="historyUsageStart" type="date" min="1971-01-01" required></label>
+          <label class="field-label" for="historyUsageEnd">结束日期<input id="historyUsageEnd" type="date" min="1971-01-01" required></label>
+          <button class="btn primary" type="submit">应用</button>
+        </div>
+        <p id="historyUsageRangeError" class="compose-error" role="alert"></p>
+      </form>
+      <div id="historyUsageContent" class="t3u-scroll-body"></div>
+    </div>
+  </div>
 
   <div class="modal hidden" id="newTaskModal" role="dialog" aria-modal="true" aria-labelledby="newTaskTitle">
-    <div class="modal-card"><div class="modal-head"><h2 id="newTaskTitle">新建远程任务</h2><button class="icon-btn" id="closeModalBtn" aria-label="关闭">×</button></div><label class="field-label">项目<select id="newTaskProject"></select></label><p class="project-directory" id="newTaskDirectory"></p><label class="field-label">执行方式<select id="newTaskExecutionMode"><option value="desktop">与 Codex 桌面共用（推荐）</option><option value="runner">独立执行（可能占用对话）</option></select></label><p class="muted" id="newTaskExecutionHint"></p><div class="new-task-options"><label class="field-label">模型<select id="newModelSelect"></select></label><label class="field-label">推理强度<select id="newEffortSelect"></select></label><label class="field-label">权限<select id="newPermissionSelect"></select></label></div><div class="modal-actions"><button class="btn" id="cancelTaskBtn">取消</button><button class="btn primary" id="createTaskBtn">创建对话</button></div><div class="modal-error" id="modalError"></div></div>
+    <div class="modal-card">
+      <div class="modal-head"><h2 id="newTaskTitle">新建远程任务</h2><button class="icon-btn" id="closeModalBtn" aria-label="关闭">×</button></div>
+      <label class="field-label">项目<select id="newTaskProject"></select></label><p class="project-directory" id="newTaskDirectory"></p>
+      <div id="newTaskCodexSettings"><label class="field-label">执行方式<select id="newTaskExecutionMode"><option value="desktop">与 Codex 桌面共用（推荐）</option><option value="runner">独立执行（可能占用对话）</option></select></label><p class="muted" id="newTaskExecutionHint"></p><div class="new-task-options"><label class="field-label">模型<select id="newModelSelect"></select></label><label class="field-label">推理强度<select id="newEffortSelect"></select></label><label class="field-label">权限<select id="newPermissionSelect"></select></label></div></div>
+      <div class="modal-actions"><button class="btn" id="cancelTaskBtn">取消</button><button class="btn primary" id="createTaskBtn">创建对话</button></div><div class="modal-error" id="modalError"></div>
+    </div>
   </div>
   <div class="modal hidden" id="modelManagementModal" role="dialog" aria-modal="true" aria-labelledby="modelManagementTitle"><div class="modal-card"><div class="modal-head"><h2 id="modelManagementTitle">可选模型</h2><button class="icon-btn" id="closeModelManagementBtn" type="button" aria-label="关闭模型管理">×</button></div><p class="muted">只显示勾选的模型，手机和电脑共用这份设置。正在运行的对话仍沿用原模型。</p><div id="modelChoices" class="project-choices"></div><div class="modal-actions"><button class="btn" id="refreshModelsBtn" type="button">刷新模型列表</button><button class="btn" id="cancelModelsBtn" type="button">取消</button><button class="btn primary" id="saveModelsBtn" type="button">保存</button></div><div id="modelManagementError" class="modal-error" role="status"></div></div></div>
   <div class="modal hidden computer-entries-modal" id="computerEntriesModal" role="dialog" aria-modal="true" aria-labelledby="computerEntriesTitle"><div class="modal-card">
@@ -164,8 +481,21 @@
     <p>在需要执行任务的电脑安装并登录 Codex，再运行完整的 EXE 安装器。已有安装会修复管理入口，并保留配置、授权和正在运行的任务。</p>
     <p class="muted">安装完成后使用桌面“Codex远程”图标。两台电脑使用同一套 EXE 管理程序，启动、更新和恢复都在窗口内完成。</p>
     <p class="muted">电脑名称可在“设备”中修改；在网页“连接手机”中查看该电脑的地址与配对码。后台代码更新时仍会保护正在执行的任务。</p>
-    <div class="modal-actions"><button class="btn" id="connectorRefreshBtn" type="button">刷新</button><a class="btn primary" id="connectorDownload" href="/codexremote-setup.exe" download>下载 Windows 安装器（EXE）</a></div>
-    <details id="legacyConnectorControls"><summary>原主电脑中转模式（可选）</summary><p class="muted">此模式仍依赖这台电脑在线。安装时输入 2，并使用下面的网址和一次性电脑连接码。</p><div class="connector-address" id="connectorUrl"></div><div class="connector-code-row"><strong id="connectorCode">尚未生成</strong><button class="btn" id="connectorCodeBtn" type="button">生成连接码</button></div><p class="muted" id="connectorAccessNote"></p><div id="connectorComputers"></div></details>
+    <div class="modal-actions"><button class="btn" id="connectorOpenEntriesBtn" type="button">管理独立入口…</button><button class="btn" id="connectorRefreshBtn" type="button">刷新</button><a class="btn primary" id="connectorDownload" href="/codexremote-setup.exe" download>下载 Windows 安装器（EXE）</a></div>
+    <section class="hub-link-client hidden" id="hubLinkClientBox">
+      <h3>把这台电脑连到主电脑（双模互联）</h3>
+      <p class="muted" id="hubLinkClientStatus">输入主电脑生成的 8 位连接码即可汇总到同一个页面（只重载后台约 1 秒，不重启 Codex）。</p>
+      <div class="hub-link-client-row">
+        <input id="hubLinkCodeInput" type="text" inputmode="numeric" maxlength="8" placeholder="8 位连接码" autocomplete="one-time-code">
+        <input id="hubLinkServerInput" type="url" placeholder="主电脑地址（自动带出）">
+      </div>
+      <div class="modal-actions">
+        <button class="btn primary" id="hubLinkConnectBtn" type="button">连接主电脑</button>
+        <button class="btn hidden" id="hubLinkDisconnectBtn" type="button">断开互联</button>
+      </div>
+      <div class="muted" id="hubLinkClientFeedback" role="status"></div>
+    </section>
+    <details id="legacyConnectorControls" open><summary>双模互联：既独立运行，又自动汇总到本机</summary><p class="muted">副机保留自己的 4317 独立网页与手机入口，同时后台自动通过局域网 / Tailscale 连回这台主电脑（主电脑关机时副机仍可独立使用）。便携版升级后，直接在副机浏览器打开「设置 → 多电脑互联」填入下面 8 位连接码即可（无需打开 CodexRemote.exe，也不重启 Codex）；源码版可在副机目录运行命令配对：</p><div class="connector-address" id="connectorUrl"></div><div class="connector-code-row"><strong id="connectorCode">尚未生成</strong><button class="btn" id="connectorCodeBtn" type="button">生成连接码</button></div><div class="connector-cmd-box"><code id="connectorHybridCmd">node src/hub-link.mjs enroll --code &lt;8位连接码&gt;</code><button class="btn" id="copyConnectorCmdBtn" type="button">复制命令</button></div><p class="muted" id="connectorAccessNote"></p><div id="connectorComputers"></div></details>
     <div class="modal-error" id="connectorError" role="status"></div>
   </div></div>
   <div class="modal hidden" id="performanceSettingsModal" role="dialog" aria-modal="true" aria-labelledby="performanceSettingsTitle">
@@ -179,7 +509,8 @@
         <label class="field-label" for="preloadScope">预加载范围<select id="preloadScope"><option value="all">所有已显示项目</option><option value="project">仅当前项目</option></select></label>
       </fieldset>
       <label class="field-label" for="historyTurns">每个对话首次加载的回合数<input id="historyTurns" type="number" min="1" max="20" step="1" required inputmode="numeric"><span class="muted">1–20 回合，也用于预加载。仍可在对话里展开更多；手动展开的历史保持原样。</span></label>
-      <p class="muted performance-help">数量越多，切换更方便，但会增加流量和内存占用。图片保持默认收起，音视频按需加载。</p>
+      <label class="performance-toggle"><input id="perfAutoLoadImages" type="checkbox" checked>直接显示聊天图片（WebP 缩略图懒加载）</label>
+      <p class="muted performance-help">开启后与 T3 一致直接以低流量 WebP 缩略图懒加载显示图片，点击可看原图；关闭后默认折叠以节省移动流量。音视频始终按需播放。</p>
       <div class="modal-actions"><button class="btn" id="resetPerformanceSettingsBtn" type="button">恢复默认</button><button class="btn" id="cancelPerformanceSettingsBtn" type="button">取消</button><button class="btn primary" id="savePerformanceSettingsBtn" type="submit">保存</button></div>
       <div class="modal-error" id="performanceSettingsError" role="status" aria-live="polite"></div>
     </form>
@@ -191,7 +522,215 @@
     <p>有两台电脑时，分别在手机浏览器打开它们各自的地址，再各安装一次。先在「左侧栏 → 设备」将电脑命名为“台式机”“笔记本”，安装名称会显示为“Codex · 台式机”“Codex · 笔记本”。已安装图标的名称更新由浏览器处理，可能不会立即改变。</p>
     <p class="muted">本机最多保存 5 条最近对话的有限文字预览；超过 7 天后不再恢复，下次打开时清除。不保存命令输出和图片文件。新内容和运行状态需要联网核对。确认授权失效或清除预览时会删除这些文字。</p>
     <p class="muted">锁屏提醒需在侧栏“提醒设置”开启后台提醒，并用测试提醒验证手机实际支持。</p>
-    <div class="modal-actions"><button id="installNowBtn" class="btn primary" type="button" hidden>安装应用</button><button id="fullscreenAppBtn" class="btn" type="button" hidden>全屏显示</button><button id="checkInstallUpdateBtn" class="btn" type="button">检查更新</button><button id="updateAppBtn" class="btn" type="button" hidden>保存草稿并更新页面</button><button id="clearResumeBtn" class="btn" type="button">清除本机文字预览</button></div><p id="installHint" class="muted" role="status"></p>
+    <div class="modal-actions"><button id="installNowBtn" class="btn primary" type="button" hidden>安装应用</button><button id="fullscreenAppBtn" class="btn" type="button" hidden>全屏显示</button><button id="clearResumeBtn" class="btn" type="button">清除本机文字预览</button></div><p id="installHint" class="muted" role="status"></p>
   </div></div>
+  <div class="modal hidden" id="subagentModal" role="dialog" aria-modal="true" aria-labelledby="subagentModalTitle">
+    <div class="modal-card subagent-modal-card">
+      <div class="modal-head">
+        <div class="subagent-modal-heading">
+          <h2 id="subagentModalTitle">子代理详情</h2>
+          <small class="muted" id="subagentModalMeta"></small>
+        </div>
+        <button class="icon-btn" id="closeSubagentModalBtn" type="button" aria-label="关闭子代理详情">×</button>
+      </div>
+      <div class="subagent-modal-body" id="subagentModalBody"><div class="muted">正在加载…</div></div>
+      <div class="modal-actions">
+        <a class="btn" id="openSubagentInT3Btn" href="#" target="_blank" rel="noopener" hidden>在原版 T3 打开 ↗</a>
+        <button class="btn" id="closeSubagentModalFooterBtn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+  <div class="inspector-diff-popover hidden" id="inspectorDiffPopover" role="tooltip"></div>
+  <div class="selection-popover hidden" id="selectionPopover" role="toolbar" aria-label="选中文本操作">
+    <button type="button" class="sel-pop-btn" id="selQuoteBtn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg><span>引用</span></button>
+    <button type="button" class="sel-pop-btn" id="selSideChatBtn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>在侧聊中提问</span></button>
+  </div>
+  <div class="citation-note-popover hidden" id="citationNotePopover" role="dialog" aria-label="添加引用批注">
+    <textarea id="citationNoteInput" rows="2" placeholder="添加批注（可选）…" autocomplete="off"></textarea>
+    <div class="citation-note-actions">
+      <button type="button" class="cn-cancel" id="citationNoteCancelBtn">取消</button>
+      <button type="button" class="cn-save" id="citationNoteSaveBtn">保存 <span aria-hidden="true">↵</span></button>
+      <button type="button" class="cn-send" id="citationNoteSendBtn">发送 <span aria-hidden="true">Ctrl+↵</span></button>
+    </div>
+  </div>
+  <div class="modal hidden" id="diffModal" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
+    <div class="modal-card diff-modal-card">
+      <div class="modal-head">
+        <div class="diff-modal-heading">
+          <h2 id="diffModalTitle">工作区更改</h2>
+          <small class="muted" id="diffModalMeta"></small>
+        </div>
+        <div class="diff-modal-controls">
+          <select id="diffModalFileSelect" aria-label="筛选更改文件"></select>
+          <button class="btn" id="diffModalWrapBtn" type="button" aria-pressed="false" title="切换代码自动换行">自动换行</button>
+          <button class="btn" id="diffModalCopyBtn" type="button">复制</button>
+          <button class="icon-btn" id="closeDiffModalBtn" type="button" aria-label="关闭差异视图">×</button>
+        </div>
+      </div>
+      <div class="diff-modal-body" id="diffModalBody"><div class="muted diff-empty">正在加载更改…</div></div>
+    </div>
+  </div>
+  <div class="codex-thread-menu hidden" id="codexThreadMenu" role="menu" aria-label="对话操作"></div>
+  <div class="modal hidden" id="quickSwitcherModal" role="dialog" aria-modal="true" aria-label="快速切换对话与正文搜索">
+    <div class="modal-card qs-card">
+      <div class="qs-search-row">
+        <span class="ntp-search-glyph" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+        <input id="quickSwitcherInput" type="search" maxlength="160" placeholder="搜索对话标题、项目、正文内容或快捷操作…" autocomplete="off" spellcheck="false" aria-label="搜索对话与正文" />
+        <button type="button" class="search-clear-btn hidden" id="quickSwitcherClearBtn" aria-label="清空搜索" title="清空">×</button>
+        <kbd class="ntp-esc-hint" aria-hidden="true">Esc</kbd>
+      </div>
+      <div class="qs-list" id="quickSwitcherList" role="listbox" aria-label="搜索结果"></div>
+      <div class="ntp-footer qs-footer">
+        <span class="ntp-meta" id="quickSwitcherMeta">↑↓ 选择 · ↵ 打开 · Esc 关闭</span>
+      </div>
+    </div>
+  </div>
+  <div class="modal hidden" id="newThreadPaletteModal" role="dialog" aria-modal="true" aria-label="在项目中新建对话">
+    <div class="modal-card ntp-card">
+      <div class="ntp-search-row">
+        <span class="ntp-search-glyph" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+        <input id="newThreadPaletteInput" type="search" placeholder="搜索项目并新建对话…" autocomplete="off" spellcheck="false" aria-label="搜索项目" />
+        <kbd class="ntp-esc-hint" aria-hidden="true">Esc</kbd>
+      </div>
+      <div class="ntp-section-label">选择项目</div>
+      <div class="ntp-list" id="newThreadPaletteList" role="listbox" aria-label="项目列表"></div>
+      <p id="newThreadPaletteError" class="modal-error ntp-error" role="alert"></p>
+      <div class="ntp-footer">
+        <span class="ntp-meta" id="newThreadPaletteMeta"></span>
+        <button class="ntp-advanced-btn" id="newThreadPaletteAdvancedBtn" type="button">高级设置…</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal hidden" id="handoffToT3Modal" role="dialog" aria-modal="true" aria-labelledby="handoffT3ModalTitle">
+    <div class="modal-card handoff-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="handoffT3ModalTitle">交给 T3 继续</h2>
+          <p class="handoff-meta" id="handoffT3Meta"></p>
+        </div>
+        <button class="icon-btn" id="handoffT3CloseBtn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="handoff-fields">
+        <label class="handoff-field" for="handoffT3TitleInput">
+          <span>新对话标题</span>
+          <input id="handoffT3TitleInput" type="text" maxlength="160" placeholder="输入 T3 对话标题…" autocomplete="off" />
+        </label>
+        <div class="handoff-grid">
+          <label class="handoff-field" for="handoffT3ProjectSelect">
+            <span>目标 T3 项目</span>
+            <select id="handoffT3ProjectSelect"></select>
+          </label>
+          <label class="handoff-field" for="handoffT3ScopeSelect">
+            <span>携带上下文</span>
+            <select id="handoffT3ScopeSelect">
+              <option value="12" selected>最初需求 + 最近 12 轮</option>
+              <option value="30">最初需求 + 最近 30 轮</option>
+              <option value="all">全部对话（按预算裁剪）</option>
+            </select>
+          </label>
+        </div>
+        <label class="handoff-field" for="handoffT3ModelSelect">
+          <span>接手模型</span>
+          <select id="handoffT3ModelSelect"></select>
+        </label>
+        <label class="handoff-field" for="handoffT3NoteInput">
+          <span>补充接手指令（可选）</span>
+          <textarea id="handoffT3NoteInput" rows="3" placeholder="例如：GPT 周额度用完了，请先检查当前工作区改动，再继续完成剩余部分。"></textarea>
+        </label>
+        <label class="handoff-check" for="handoffT3AutoSwitch">
+          <input id="handoffT3AutoSwitch" type="checkbox" checked />
+          <span>创建后自动切换到 T3 标签页打开该对话</span>
+        </label>
+        <label class="handoff-check" for="handoffT3SendNow">
+          <input id="handoffT3SendNow" type="checkbox" />
+          <span>创建后立即发送给模型开始执行（不勾选则仅填入 T3 输入框，由你决定是否发送）</span>
+        </label>
+      </div>
+      <p class="handoff-hint">只单向读取当前这一条 Codex 对话生成 T3 新会话，不会扫描整个项目，也不会改动原 Codex 记录。</p>
+      <p id="handoffT3Error" class="modal-error" role="alert"></p>
+      <div class="handoff-actions">
+        <button class="btn efh-btn-cancel" id="handoffT3CancelBtn" type="button">取消</button>
+        <button class="btn primary efh-btn-keep-files" id="handoffT3SubmitBtn" type="button">转到 T3（待发送）</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal hidden" id="renameThreadModal" role="dialog" aria-modal="true" aria-labelledby="renameThreadTitle">
+    <div class="modal-card edit-from-here-card">
+      <div class="edit-from-here-head">
+        <h2 id="renameThreadTitle">重命名对话</h2>
+      </div>
+      <label class="field-label rename-thread-field" for="renameThreadInput">
+        <input id="renameThreadInput" type="text" maxlength="160" placeholder="输入新的对话标题…" autocomplete="off" />
+      </label>
+      <p id="renameThreadError" class="modal-error" role="alert"></p>
+      <div class="edit-from-here-actions">
+        <button class="btn efh-btn-cancel" id="renameThreadCancelBtn" type="button">取消</button>
+        <button class="btn primary efh-btn-keep-files" id="renameThreadSaveBtn" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal hidden" id="deleteThreadModal" role="dialog" aria-modal="true" aria-labelledby="deleteThreadTitle" aria-describedby="deleteThreadDesc">
+    <div class="modal-card edit-from-here-card">
+      <div class="edit-from-here-head">
+        <h2 id="deleteThreadTitle">删除对话？</h2>
+        <p id="deleteThreadDesc" class="edit-from-here-desc">确定要永久删除此对话吗？该对话的本地记录将被移除且无法恢复。</p>
+      </div>
+      <p id="deleteThreadError" class="modal-error" role="alert"></p>
+      <div class="edit-from-here-actions">
+        <button class="btn efh-btn-cancel" id="deleteThreadCancelBtn" type="button">取消</button>
+        <button class="btn efh-btn-delete" id="deleteThreadConfirmBtn" type="button">删除对话</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal hidden" id="editFromHereModal" role="dialog" aria-modal="true" aria-labelledby="editFromHereTitle" aria-describedby="editFromHereDesc">
+    <div class="modal-card edit-from-here-card">
+      <div class="edit-from-here-head">
+        <h2 id="editFromHereTitle">从这里编辑？</h2>
+        <p id="editFromHereDesc" class="edit-from-here-desc">聊天将回到这条消息之前。你的提示词和附件会回到输入框。选择「同时还原文件」还会撤销你自己的修改。</p>
+      </div>
+      <p id="editFromHereError" class="modal-error" role="alert"></p>
+      <div class="edit-from-here-actions">
+        <button class="btn efh-btn-cancel" id="editFromHereCancelBtn" type="button">取消</button>
+        <button class="btn efh-btn-revert-files" id="editFromHereRevertFilesBtn" type="button" disabled title="Codex 对话未记录按回合文件快照，仅支持回退聊天并保留更改">同时还原文件</button>
+        <button class="btn primary efh-btn-keep-files" id="editFromHereKeepFilesBtn" type="button">回退并保留更改</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal image-lightbox-modal hidden" id="imageLightboxModal" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
+    <div class="lightbox-shell">
+      <div class="lightbox-bar">
+        <div class="lightbox-meta">
+          <span id="lightboxTitle" class="lightbox-title">图片预览</span>
+          <span id="lightboxCounter" class="lightbox-counter"></span>
+        </div>
+        <div class="lightbox-actions">
+          <a class="lightbox-btn" id="lightboxOpenRaw" href="#" target="_blank" rel="noopener noreferrer">打开原图 ↗</a>
+          <button class="lightbox-btn lightbox-close" id="lightboxCloseBtn" type="button" aria-label="关闭图片预览">×</button>
+        </div>
+      </div>
+      <div class="lightbox-stage" id="lightboxStage">
+        <button class="lightbox-nav lightbox-prev" id="lightboxPrevBtn" type="button" aria-label="上一张" hidden>‹</button>
+        <img id="lightboxImg" class="lightbox-img" alt="" />
+        <div id="lightboxError" class="lightbox-error hidden" role="status">原图加载失败，可尝试点击右上角“打开原图”。</div>
+        <button class="lightbox-nav lightbox-next" id="lightboxNextBtn" type="button" aria-label="下一张" hidden>›</button>
+      </div>
+    </div>
+  </div>
+  <div class="modal hidden" id="pastedTextModal" role="dialog" aria-modal="true" aria-labelledby="pastedTextModalTitle">
+    <div class="modal-card pasted-text-modal-card">
+      <div class="modal-head">
+        <div class="pasted-text-modal-heading">
+          <h2 id="pastedTextModalTitle">pasted-text.txt</h2>
+          <small class="muted" id="pastedTextModalMeta"></small>
+        </div>
+        <button class="icon-btn" id="closePastedTextModalBtn" type="button" aria-label="关闭粘贴内容预览">×</button>
+      </div>
+      <pre class="pasted-text-modal-body" id="pastedTextModalBody"></pre>
+      <div class="modal-actions pasted-text-modal-actions">
+        <button class="btn" id="pastedTextRemoveBtn" type="button">移除</button>
+        <button class="btn primary" id="pastedTextExpandBtn" type="button">展开到输入框</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

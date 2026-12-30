@@ -12,10 +12,11 @@ import {updateSource,availableRelease,downloadRelease} from './connector-updates
 import {reuseRuntime,recordManagedRelease,cleanupManagedReleases} from './installation-storage.mjs';
 import {applicationEntries} from './application-entries.mjs';
 import {initializeApplication} from './portable-start.mjs';
+import {ensurePortableIntegration} from './portable-integration.mjs';
 
 const exec=promisify(execFile);
 const versionPattern=/^[a-f0-9]{20}$/;
-async function jsonFile(file){return JSON.parse(await fs.readFile(file,'utf8'));}
+async function jsonFile(file){return JSON.parse((await fs.readFile(file,'utf8')).replace(/^\ufeff/,''));}
 async function save(file,value){await fs.mkdir(path.dirname(file),{recursive:true});await fs.writeFile(file+'.tmp',JSON.stringify(value,null,2),{mode:0o600});await fs.rename(file+'.tmp',file);}
 export async function installation(home){
   const current=await jsonFile(path.join(home,'current.json'));
@@ -23,11 +24,26 @@ export async function installation(home){
   const directory=path.join(home,'versions',current.version);
   return {current,directory,node:path.join(directory,'runtime','node.exe'),app:path.join(directory,'app'),config:await jsonFile(path.join(home,'state','connector.json'))};
 }
+async function fileDigest(file){
+  const bytes=await fs.readFile(file);
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
 export async function ensureStableRuntime(home,versionDirectory){
   const source=path.join(versionDirectory,'runtime','node.exe'),stable=path.join(home,'runtime','node.exe');
   await fs.access(source);await fs.mkdir(path.dirname(stable),{recursive:true});
+  try{
+    const [srcStat,dstStat]=await Promise.all([fs.stat(source),fs.stat(stable)]);
+    if(srcStat.size===dstStat.size && await fileDigest(source)===await fileDigest(stable))return stable;
+  }catch(error){if(error.code!=='ENOENT')throw error;}
   const temporary=stable+'.'+process.pid+'.tmp';
-  try{await fs.copyFile(source,temporary);await fs.rename(temporary,stable);}finally{await fs.unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}
+  try{
+    await fs.copyFile(source,temporary);
+    try{await fs.rename(temporary,stable);}
+    catch(error){
+      if(['EPERM','EBUSY','EACCES'].includes(error.code))return source;
+      throw error;
+    }
+  }finally{await fs.unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}
   return stable;
 }
 const controlPipe=config=>'\\\\.\\pipe\\codex-relay-connector-'+config.id;
@@ -140,7 +156,7 @@ export async function activateUpdate(home,before,apply,{refresh=refreshEntries,s
     await apply();
     if(busy && await busy(before.config)){await save(path.join(home,'current.json'),before.current);return false;}
     await refresh(home);await stopRunning(before.config);await launchConnector(home);
-    if(before.config.mode==='independent')await verify(home,(await installation(home)).current.version);
+    if(['independent','hybrid'].includes(before.config.mode))await verify(home,(await installation(home)).current.version);
     await cleanupManagedReleases(home,{keep:[before.current.version]}).catch(()=>{});
     return true;
   }catch(error){
@@ -165,7 +181,7 @@ export async function autoUpdate(home,options={}){
     if(!settings)return {status:'disabled'};
     return await withUpdateLock(home,async()=>{
       const before=await installation(home);
-      if(before.config.mode!=='independent')return {status:'disabled'};
+      if(!['independent','hybrid'].includes(before.config.mode))return {status:'disabled'};
       const source=updateSource(await jsonFile(path.join(home,'state','update-source.json')));
       const release=await availableRelease(source,options),{url,manifest}=release;
       if(release.status==='empty')return {status:'empty'};
@@ -206,6 +222,9 @@ async function run(home){
   // only the long-lived Relay service uses this fixed path.
   const serviceNode=await ensureStableRuntime(home,installed.directory);
   service=supervise(serviceNode,[runtime],{cwd:config.cwd,windowsHide:true,stdio:['pipe',log.fd,log.fd],env:{...process.env,CODEX_RELAY_PARENT_PIPE:'1',CODEX_RELAY_DATA_DIR:path.join(home,'state'),CODEX_RELAY_RELEASE_ID:current.version}},{onState:state=>log.write(JSON.stringify({at:Date.now(),...state})+'\n').catch(()=>{})});
+  void ensurePortableIntegration(home,{appDir:app,nodePath:serviceNode})
+    .then(result=>log.write(JSON.stringify({at:Date.now(),integration:result})+'\n').catch(()=>{}))
+    .catch(error=>log.write(JSON.stringify({at:Date.now(),integrationError:error.message})+'\n').catch(()=>{}));
   let closing=false;
   function shutdown(){if(closing)return;closing=true;service?.stop();server.close();setTimeout(()=>process.exit(0),700);}
   process.on('SIGINT',shutdown);process.on('SIGTERM',shutdown);

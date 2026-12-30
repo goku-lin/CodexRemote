@@ -44,7 +44,7 @@ function renderList(lines, start) {
     while (index < lines.length && lines[index].trim() && !listItem(lines[index])) {
       const indent = (lines[index].match(/^\s*/) || [''])[0].replace(/\t/g, '    ').length;
       if (indent <= first.indent) break;
-      items.at(-1) += `\n${lines[index].trim()}`; index++;
+      items[items.length - 1] += `\n${lines[index].trim()}`; index++;
     }
     while (index < lines.length && !lines[index].trim()) {
       if (listItem(lines[index + 1] || '')?.indent === first.indent) break;

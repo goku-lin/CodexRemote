@@ -113,7 +113,7 @@ test('native IPC rejects unauthenticated peers and RPCs outside the thread/turn 
     socket.on('error', () => {}); socket.once('close', () => { clearTimeout(timer); resolve(); });
     socket.once('connect', () => socket.write(JSON.stringify({ type: 'hello', token: 'wrong-token' }) + '\n'));
   });
-  await assert.rejects(client.request('thread/delete', { threadId: 'original' }), /Unsupported/);
+  await assert.rejects(client.request('account/delete', { threadId: 'original' }), /Unsupported/);
   await assert.rejects(client.request('thread/goal/set', { threadId: 'original', objective: 'unwanted' }), /明确的用户操作/);
   assert.ok(!core.some(message => message.method === 'thread/goal/set'));
 });
@@ -164,7 +164,7 @@ test('a configured but stopped native connection fails clearly instead of revert
   const bridge = new DesktopBridge({ CODEX_RELAY_NATIVE_ENDPOINT: endpointFile, CODEX_APP_TOOLS_PIPE_PATH: 'fixture', CODEX_THREAD_ID: 'fixture' });
   bridge.tool = () => { throw new Error('Forwarding must not be used'); };
   t.after(async () => { bridge.close(); assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir())); await rm(directory, { recursive: true, force: true }); });
-  await assert.rejects(bridge.send({ threadId: 'original', text: '继续' }), /原生入口尚未启动/);
+  await assert.rejects(bridge.send({ threadId: 'original', text: '继续' }), /尚未连接代理通道|原生入口尚未启动/);
 });
 
 test('unloaded native threads resume their original ID before sending, without creating another conversation', async t => {

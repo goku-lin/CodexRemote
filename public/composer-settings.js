@@ -1,4 +1,6 @@
-export const effortLabels = { none:'无', minimal:'最少', low:'低', medium:'中', high:'高', xhigh:'极高', max:'Max', ultra:'Ultra' };
+export const effortLabels = { none:'无', minimal:'最少', low:'低', medium:'中', high:'高', xhigh:'极高', max:'Max', ultra:'Ultra', persistent:'Persistent' };
+
+const isDesktopOwned = session => session.executionOwner === 'desktop' || (session.source === 'imported' && session.executionOwner !== 'runner');
 
 export function sessionChoices(session = {}, choices = {}) {
   const currentModel = session.nativeModel || session.model || '';
@@ -6,7 +8,7 @@ export function sessionChoices(session = {}, choices = {}) {
   const currentEffort = session.nativeModel ? session.nativeEffort : session.effort;
   return { ...choices, model:choices.model || currentModel,
     effort:choices.effort || (inherited && currentEffort) || '',
-    permission:choices.permission ?? (session.executionOwner === 'desktop' ? '' : session.permission ?? '') };
+    permission:choices.permission ?? (isDesktopOwned(session) ? '' : session.permission ?? '') };
 }
 
 export function effectiveSettings(catalog = {}, session = {}, choices = {}, {nativeFast=false} = {}) {
@@ -17,10 +19,10 @@ export function effectiveSettings(catalog = {}, session = {}, choices = {}, {nat
   const desired = selected.effort || model?.defaultReasoningEffort || catalog.defaultEffort;
   const effortIndex = Math.max(0, efforts.findIndex(item => item.reasoningEffort === desired));
   const effort = efforts[effortIndex]?.reasoningEffort;
-  const permission = choices.permission || session.nativePermission || (session.executionOwner === 'desktop' ? undefined : session.permission || catalog.defaultPermission);
-  const permissionPending=Boolean(session.executionOwner==='desktop' && choices.permission && choices.permission!==session.nativePermission);
+  const desktopOwned = isDesktopOwned(session);
+  const permission = choices.permission || session.nativePermission || (desktopOwned ? undefined : session.permission || catalog.defaultPermission);
+  const permissionPending = Boolean(desktopOwned && choices.permission && choices.permission !== session.nativePermission);
   const fastTier=model?.serviceTiers?.find(tier=>tier.name?.toLowerCase() === 'fast' || ['fast','priority'].includes(tier.id));
-  const desktopOwned=session.executionOwner === 'desktop' || session.source === 'imported' && session.executionOwner !== 'runner';
   const fastReadOnly=desktopOwned && !nativeFast;
   const nativeTier=session.nativeServiceTier || 'default';
   const serviceTier=desktopOwned ? (!fastReadOnly ? choices.serviceTier ?? nativeTier : nativeTier) : choices.serviceTier ?? session.serviceTier ?? session.nativeServiceTier ?? catalog.defaultServiceTier ?? model?.defaultServiceTier ?? 'default';

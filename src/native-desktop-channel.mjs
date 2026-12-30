@@ -1,18 +1,21 @@
 import net from 'node:net';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync, readFileSync } from 'node:fs';
 import { readFile, writeFile, rename, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { projectRoot } from './layout.mjs';
 import { threadOptions, turnOptions } from './relay-options.mjs';
 import { EventEmitter } from 'node:events';
 import { nativeRequestMethods, validateNativeResponse } from '../public/native-requests.js';
-import {prepareMessageEdit} from './message-edit.mjs';
+import {prepareMessageEdit,prepareMessageRewind} from './message-edit.mjs';
 
 const MAX_FRAME = 80 * 1024 * 1024;
-const ALLOWED = new Set(['thread/start','thread/read', 'thread/resume', 'thread/revert', 'turn/start', 'turn/steer', 'turn/interrupt','thread/goal/get','thread/goal/set','thread/goal/clear']);
-const MUTATING = new Set(['thread/start','thread/resume','thread/revert', 'turn/start', 'turn/steer', 'turn/interrupt', 'relay/respond','thread/goal/set','thread/goal/clear']);
-const CAPABILITIES = { steer: true, interrupt: true, events: true, serverRequests: true, edit: true,editRevision:2,goals:true,createThreads:true };
+const ALLOWED = new Set(['thread/start','thread/read', 'thread/resume', 'thread/unsubscribe', 'thread/name/set', 'thread/fork', 'thread/revert', 'thread/sample', 'thread/archive', 'thread/unarchive', 'thread/delete', 'thread/compact/start', 'turn/start', 'turn/steer', 'turn/interrupt','thread/goal/get','thread/goal/set','thread/goal/clear']);
+const MUTATING = new Set(['thread/start','thread/resume','thread/name/set','thread/fork','thread/revert', 'thread/archive', 'thread/unarchive', 'thread/delete', 'thread/compact/start', 'turn/start', 'turn/steer', 'turn/interrupt', 'relay/respond','thread/goal/set','thread/goal/clear']);
+const CAPABILITIES = { steer: true, interrupt: true, events: true, serverRequests: true, edit: true,editRevision:2,fork:true,goals:true,createThreads:true,promptSuggestions:true, threadActions: true, compact: true, hotReloadPolicy: true };
+export const NATIVE_POLICY_METHOD_RE = /^(thread|turn|skills|mcpServer|config|account|model|review)\/[A-Za-z0-9_/-]{1,80}$/;
+export const isSafePolicyMethod = method => typeof method === 'string' && NATIVE_POLICY_METHOD_RE.test(method);
+const CAPABILITY_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,48}$/;
 const key = id => typeof id + ':' + String(id);
 const send = (stream, message) => stream.write(JSON.stringify(message) + '\n');
 
@@ -39,13 +42,61 @@ function readFrames(stream, receive, failed) {
 // initialize, server requests and responses remain on its original stdio path.
 // Relay may submit only the documented thread/turn RPCs listed above.
 export class NativeDesktopHost {
-  constructor({ endpointFile, writeCore, writeDesktop, pid = process.pid }) {
+  constructor({ endpointFile, policyFile, writeCore, writeDesktop, pid = process.pid }) {
     this.endpointFile = endpointFile; this.writeCore = writeCore; this.writeDesktop = writeDesktop;
+    this.policyFile = policyFile || (endpointFile ? path.join(path.dirname(endpointFile), 'native-proxy-policy.json') : null);
+    this.policyMtimeMs = -1; this.policyCheckedAt = 0;
+    this.allowed = new Set(ALLOWED); this.mutating = new Set(MUTATING); this.capabilities = { ...CAPABILITIES };
     this.pid = pid; this.token = randomBytes(32).toString('hex');
     this.prefix = 'relay-native-' + randomUUID() + ':';
     this.nextId = 1; this.pending = new Map(); this.peers = new Set();
     this.activeTurns = new Map(); this.initialized = false; this.initializationIds = new Set();
     this.serverRequests = new Map(); this.resolvedRequests = new Set();
+    this.desktopSampleRequests = new Map();
+  }
+  reloadPolicy(force = false) {
+    if (!this.policyFile) return false;
+    const now = Date.now();
+    if (!force && now - this.policyCheckedAt < 500) return false;
+    this.policyCheckedAt = now;
+    let mtimeMs;
+    try {
+      mtimeMs = statSync(this.policyFile).mtimeMs;
+    } catch {
+      if (this.policyMtimeMs !== -1) {
+        this.policyMtimeMs = -1;
+        this.allowed = new Set(ALLOWED);
+        this.mutating = new Set(MUTATING);
+        this.capabilities = { ...CAPABILITIES };
+      }
+      return false;
+    }
+    if (!force && mtimeMs === this.policyMtimeMs) return false;
+    try {
+      const parsed = JSON.parse(readFileSync(this.policyFile, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      const nextAllowed = new Set(ALLOWED);
+      const nextMutating = new Set(MUTATING);
+      const nextCapabilities = { ...CAPABILITIES };
+      if (Array.isArray(parsed.extraAllowed)) {
+        for (const method of parsed.extraAllowed) if (isSafePolicyMethod(method)) nextAllowed.add(method);
+      }
+      if (Array.isArray(parsed.extraMutating)) {
+        for (const method of parsed.extraMutating) if (isSafePolicyMethod(method)) nextMutating.add(method);
+      }
+      if (parsed.extraCapabilities && typeof parsed.extraCapabilities === 'object' && !Array.isArray(parsed.extraCapabilities)) {
+        for (const [capKey, value] of Object.entries(parsed.extraCapabilities)) {
+          if (CAPABILITY_KEY_RE.test(capKey) && typeof value === 'boolean') nextCapabilities[capKey] = value;
+        }
+      }
+      this.allowed = nextAllowed;
+      this.mutating = nextMutating;
+      this.capabilities = nextCapabilities;
+      this.policyMtimeMs = mtimeMs;
+      return true;
+    } catch {
+      return false;
+    }
   }
   async listen() {
     await mkdir(path.dirname(this.endpointFile), { recursive: true });
@@ -77,7 +128,13 @@ export class NativeDesktopHost {
           socket.destroy(); return;
         }
         peer.authenticated = true; clearTimeout(authTimer);
-        send(socket, { type: 'ready', version: 1, initialized: this.initialized, capabilities: CAPABILITIES, activeTurns: Object.fromEntries(this.activeTurns) });
+        this.reloadPolicy();
+        send(socket, { type: 'ready', version: 1, initialized: this.initialized, capabilities: this.capabilities, activeTurns: Object.fromEntries(this.activeTurns) });
+        return;
+      }
+      if (message.id != null && message.method === 'relay/reloadPolicy') {
+        this.reloadPolicy(true);
+        send(socket, { id: message.id, result: { capabilities: this.capabilities, allowed: [...this.allowed] } });
         return;
       }
       if (message.id != null && message.method === 'relay/subscribe') {
@@ -101,7 +158,8 @@ export class NativeDesktopHost {
         } catch (error) { send(socket, { id: message.id, error: { message: error.message } }); }
         return;
       }
-      if (message.id == null || !ALLOWED.has(message.method) || !message.params ||
+      this.reloadPolicy();
+      if (message.id == null || !this.allowed.has(message.method) || !message.params ||
           (message.method==='thread/start' ? typeof message.params.cwd!=='string' || !message.params.cwd.trim() : typeof message.params.threadId !== 'string' || !message.params.threadId.trim())) {
         send(socket, { id: message.id, error: { message: 'Unsupported native Desktop request' } }); return;
       }
@@ -125,6 +183,13 @@ export class NativeDesktopHost {
   }
   fromDesktop(message) {
     if (message.method === 'initialize' && message.id != null) this.initializationIds.add(key(message.id));
+    if (message.method === 'thread/sample' && message.id != null && typeof message.params?.threadId === 'string' && message.params.threadId.trim()) {
+      this.desktopSampleRequests.set(key(message.id), {
+        threadId: message.params.threadId,
+        expectedTurnId: typeof message.params.expectedTurnId === 'string' && message.params.expectedTurnId ? message.params.expectedTurnId : null
+      });
+      while (this.desktopSampleRequests.size > 128) this.desktopSampleRequests.delete(this.desktopSampleRequests.keys().next().value);
+    }
     if (!message.method && message.id != null) {
       if (this.resolvedRequests.has(key(message.id))) return;
       if (this.serverRequests.has(key(message.id))) this.claimRequest(message.id, 'desktop');
@@ -138,7 +203,7 @@ export class NativeDesktopHost {
     if (message.id != null && this.initializationIds.delete(key(message.id)) &&
         !message.error && Object.hasOwn(message, 'result')) this.initialized = true;
     if (message.method === 'turn/started') this.activeTurns.set(message.params.threadId, message.params.turn.id);
-    if (message.method === 'thread/archived' || message.method === 'thread/status/changed' && ['idle','notLoaded','systemError'].includes(message.params.status?.type)) this.activeTurns.delete(message.params.threadId);
+    if (message.method === 'thread/archived' || message.method === 'thread/deleted' || message.method === 'thread/status/changed' && ['idle','notLoaded','systemError'].includes(message.params.status?.type)) if (message.params?.threadId) this.activeTurns.delete(message.params.threadId);
     if (message.method === 'turn/completed') {
       this.activeTurns.delete(message.params.threadId);
       for (const request of this.serverRequests.values()) if (request.params.threadId === message.params.threadId) this.claimRequest(request.id);
@@ -147,7 +212,8 @@ export class NativeDesktopHost {
     const request = message.id == null ? null : this.pending.get(key(message.id));
     if (request) {
       this.pending.delete(key(message.id));
-      if(request.method==='thread/start' && !message.error && message.result?.thread?.id && request.peer)request.peer.threads.add(message.result.thread.id);
+      if((request.method==='thread/start' || request.method==='thread/fork') && !message.error && message.result?.thread?.id && request.peer)request.peer.threads.add(message.result.thread.id);
+      if ((request.method === 'thread/archive' || request.method === 'thread/delete') && !message.error && request.threadId) this.activeTurns.delete(request.threadId);
       if (request.method === 'turn/start' && message.result?.turn?.id) this.activeTurns.set(request.threadId, message.result.turn.id);
       if (request.peer && !request.peer.socket.destroyed) send(request.peer.socket, { ...message, id: request.id });
       return;
@@ -157,8 +223,22 @@ export class NativeDesktopHost {
     if (message.id != null && nativeRequestMethods.has(message.method) && message.params?.threadId) {
       this.resolvedRequests.delete(key(message.id)); this.serverRequests.set(key(message.id), message);
     }
+    if (message.id != null && this.desktopSampleRequests.has(key(message.id))) {
+      const sampleRec = this.desktopSampleRequests.get(key(message.id));
+      this.desktopSampleRequests.delete(key(message.id));
+      if (!message.error && typeof message.result?.text === 'string') {
+        this.broadcast({
+          method: 'relay/promptSuggestion',
+          params: {
+            threadId: sampleRec.threadId,
+            sourceTurnId: message.result.sourceTurnId || sampleRec.expectedTurnId || null,
+            text: message.result.text
+          }
+        }, true);
+      }
+    }
     this.writeDesktop(message);
-    const lifecycle = ['turn/started', 'turn/completed', 'thread/status/changed', 'thread/archived'].includes(message.method);
+    const lifecycle = ['turn/started', 'turn/completed', 'thread/status/changed', 'thread/archived', 'thread/deleted'].includes(message.method);
     const notification = message.id == null && /^(thread\/|turn\/|item\/|serverRequest\/|error$)/.test(message.method || '');
     const serverRequest = message.id != null && nativeRequestMethods.has(message.method);
     if (notification || serverRequest) this.broadcast(message, lifecycle);
@@ -178,7 +258,7 @@ export class NativeDesktopHost {
   async close() {
     for (const peer of this.peers) peer.socket.destroy();
     if (this.server?.listening) await new Promise(resolve => this.server.close(resolve));
-    this.pending.clear(); this.initializationIds.clear();
+    this.pending.clear(); this.initializationIds.clear(); this.desktopSampleRequests.clear();
     try {
       const record = JSON.parse(await readFile(this.endpointFile, 'utf8'));
       if (record.token === this.token) await unlink(this.endpointFile);
@@ -204,17 +284,17 @@ export class NativeDesktopClient extends EventEmitter {
     let record;
     try { record = JSON.parse(await readFile(this.endpointFile, 'utf8')); }
     catch (error) {
-      if (error.code === 'ENOENT') throw new Error('桌面原生入口尚未启动。请结束当前桌面回合，关闭 Codex 后使用 Relay 桌面入口重新打开；输入已保留。');
+      if (error.code === 'ENOENT') throw new Error('这台电脑的 Codex 桌面版尚未连接代理通道。请确认 Codex 桌面版已打开（若一直在运行，等当前任务结束后正常关闭再重新打开即可）；输入已保留。');
       throw error;
     }
     const validPipe = typeof record.pipe === 'string' && (process.platform === 'win32' ?
       record.pipe.startsWith('\\\\.\\pipe\\codex-relay-native-') :
       path.dirname(path.resolve(record.pipe)) === path.dirname(path.resolve(this.endpointFile)));
-    if (record.version !== 1 || !validPipe || !/^[a-f0-9]{64}$/.test(record.token)) throw new Error('桌面原生连接记录无效，请重新启动原生连接入口。');
+    if (record.version !== 1 || !validPipe || !/^[a-f0-9]{64}$/.test(record.token)) throw new Error('桌面通道连接记录无效，请正常关闭并重新打开这台电脑上的 Codex 桌面版。');
     this.endpointToken = record.token;
     await new Promise((resolve, reject) => {
       const socket = this.socket = net.createConnection(record.pipe);
-      const timer = setTimeout(() => { socket.destroy(); reject(new Error('桌面原生连接超时，请从 Relay 桌面入口重新启动 Codex。')); }, 5000);
+      const timer = setTimeout(() => { socket.destroy(); reject(new Error('连接这台电脑的 Codex 桌面版超时，请确认桌面版正常运行或重开一次后重试。')); }, 5000);
       const fail = error => { clearTimeout(timer); reject(error); if (this.socket === socket) this.disconnect(error); };
       socket.on('error', fail);
       socket.on('close', () => fail(new Error('桌面原生连接已关闭。请确认是否收到消息，避免重复发送。')));
@@ -228,7 +308,7 @@ export class NativeDesktopClient extends EventEmitter {
           this.connected = true; this.emit('connection', true); resolve(); return;
         }
         if (message.method === 'turn/started') this.activeTurns.set(message.params.threadId, message.params.turn.id);
-        if (message.method === 'thread/archived' || message.method === 'thread/status/changed' && ['idle','notLoaded','systemError'].includes(message.params.status?.type)) this.activeTurns.delete(message.params.threadId);
+        if (message.method === 'thread/archived' || message.method === 'thread/deleted' || message.method === 'thread/status/changed' && ['idle','notLoaded','systemError'].includes(message.params.status?.type)) if (message.params?.threadId) this.activeTurns.delete(message.params.threadId);
         if (message.method === 'turn/completed' && this.activeTurns.get(message.params.threadId)===message.params.turn.id) this.activeTurns.delete(message.params.threadId);
         if (message.method) {
           if (message.id != null && nativeRequestMethods.has(message.method)) this.serverRequests.set(key(message.id), {threadId:message.params.threadId,requestId:message.id});
@@ -304,6 +384,24 @@ export class NativeDesktopClient extends EventEmitter {
       if(result.turn?.id)this.activeTurns.set(command.threadId,result.turn.id);
       return result;
     } catch(error) {error.rolledBack=rolledBack || Boolean(command.recoveryInput);throw error;}
+  }
+  async rewind(command) {
+    await this.connect();
+    if(!this.capabilities.edit || this.capabilities.editRevision!==2)throw new Error('当前桌面代理尚未加载新版回退协议；请等任务结束后通过启动器重新打开 Codex。');
+    let {thread}=await this.request('thread/read',{threadId:command.threadId,includeTurns:true});
+    if(thread?.status?.type==='notLoaded') {
+      await this.request('thread/resume',{threadId:command.threadId,excludeTurns:true});
+      ({thread}=await this.request('thread/read',{threadId:command.threadId,includeTurns:true}));
+    }
+    const plan=prepareMessageRewind(thread,command);
+    const result=await this.request('thread/revert',{threadId:command.threadId,beforeTurnId:plan.beforeTurnId});
+    this.activeTurns.delete(command.threadId);
+    return {thread:result.thread,restoredText:plan.restoredText,restoredImages:plan.restoredImages};
+  }
+  async fork(command) {
+    await this.connect();
+    if(!this.capabilities.fork)throw Object.assign(new Error('当前桌面代理尚未加载分叉能力。'),{code:'FORK_UNSUPPORTED'});
+    return this.request('thread/fork',command.params);
   }
   async send(command) {
     const { threadId } = command;

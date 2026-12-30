@@ -80,6 +80,36 @@ test('accepted delivery IDs survive restart; interrupted dispatch is not replaye
   restarted.update(check.id,'accepted');assert.equal(new DeliveryStore(dir).get(check.id).state,'accepted');
 });
 
+test('DeliveryStore prunes old settled requests while keeping unsettled and newest 200 settled, and debounces sessionChanged', t => {
+  const dir = directory(t);
+  const requests = {};
+  for (let i = 0; i < 260; i++) {
+    const id = `settled-req-${String(i).padStart(6, '0')}`;
+    requests[id] = { id, scope: 'turn:s', fingerprint: 'f', sessionId: 's1', deviceId: 'local', state: 'accepted', at: 1000 + i };
+  }
+  requests['unsettled-req-0001'] = { id: 'unsettled-req-0001', scope: 'turn:s', fingerprint: 'f', sessionId: 's1', deviceId: 'local', state: 'uncertain', at: 1 };
+  requests['queued-req-0000001'] = { id: 'queued-req-0000001', scope: 'turn:s', fingerprint: 'f', sessionId: 's1', deviceId: 'local', state: 'queued', at: 2, command: { type: 'startTurn' } };
+  fs.writeFileSync(path.join(dir, 'deliveries.json'), JSON.stringify({ requests, sessions: { s1: { id: 's1', title: 'Old', historyRequested: false, historyLoaded: false } } }));
+
+  const store = new DeliveryStore(dir);
+  assert.ok(store.get('unsettled-req-0001'), 'unsettled must survive pruning');
+  assert.ok(store.get('queued-req-0000001'), 'queued must survive pruning');
+  assert.equal(store.get('settled-req-000000'), undefined, 'oldest settled must be pruned');
+  assert.ok(store.get('settled-req-000259'), 'newest settled must survive pruning');
+  assert.equal(Object.values(store.data.requests).filter(r => r.state === 'accepted').length, 200);
+
+  // Unchanged session metadata does not schedule or write; changed metadata flushes cleanly on close()
+  const beforeMtime = fs.statSync(store.file).mtimeMs;
+  store.sessionChanged({ id: 's1', title: 'Old', historyRequested: true, historyLoaded: true });
+  assert.equal(store._flushTimer, null);
+  store.sessionChanged({ id: 's1', title: 'Updated' });
+  assert.ok(store._flushTimer !== null);
+  store.close();
+  assert.equal(store._flushTimer, null);
+  assert.equal(new DeliveryStore(dir).data.sessions.s1.title, 'Updated');
+  assert.ok(fs.statSync(store.file).mtimeMs >= beforeMtime);
+});
+
 test('undispatched work survives restart and Runner authentication remains stable',t=>{
   const dir=directory(t);const store=new DeliveryStore(dir);const session={id:'session',deviceId:'local',events:[]};
   const check=store.check('fedcba9876543210','create',{prompt:'hello'});store.add(check,session,{session},{type:'startThread'});

@@ -66,11 +66,16 @@ export function applyDesktopRuntime(session,turns=session.turns || []) {
     if(session.status!=='interrupting')session.status=flags.includes('waitingOnApproval') ? 'waiting_approval' : flags.includes('waitingOnUserInput') ? 'waiting_input' : 'running';
     const turn=turns.find(turn=>turn.id===runtime.turnId);
     if(turn){turn.status='inProgress';turn.completedAt=0;}
+    if(!session.activeTurnStartedAt){
+      const fallbackTurn=turn||(turns.at(-1)&&['inProgress','running'].includes(turns.at(-1).status)?turns.at(-1):null);
+      session.activeTurnStartedAt=Number(fallbackTurn?.startedAt)||runtime.observedAt||Date.now();
+    }
   }else if(session.executionOwner==='desktop') {
     session.threadStatus=runtime.status.type;
     const snapshot={...session,turns};
     applyThreadStatus(snapshot,runtime.status,runtime.observedAt);
     session.status=snapshot.status;session.activeTurnId=snapshot.activeTurnId;session.liveTurn=snapshot.liveTurn;
+    if(!['running','starting','waiting_input','waiting_approval','interrupting'].includes(session.status))session.activeTurnStartedAt=null;
   }
 }
 

@@ -35,9 +35,12 @@ export function rememberDesktopEvent(session, event) {
     const item = { id: itemId, type, status: 'inProgress', ...previous?.message.params.item,at:previous?.message.params.item.at || previous?.at || event.at };
     if(type==='commandExecution'&&!item.startedAt)item.timingSource='unknown';
     const field = type === 'commandExecution' ? 'aggregatedOutput' : 'text';
-    const limit = field === 'aggregatedOutput' ? 24000 : 80000;
     const value = (item[field] || '') + (params.delta || '');
-    item[field] = value.length > limit ? value.slice(0,limit) + '\n…（内容已截断）' : value;
+    if (field === 'aggregatedOutput') {
+      item[field] = value.length > 24000 ? value.slice(0, 24000) + '\n…（内容已截断）' : value;
+    } else {
+      item[field] = value;
+    }
     session.liveItems.set(itemId, { ...event, message: { method: 'item/started', params: { threadId: params.threadId, turnId: params.turnId, item } } });
   } else if (['turn/started', 'turn/completed', 'turn/plan/updated', 'turn/diff/updated', 'error'].includes(message.method)) {
     session.liveNotices.set(`${message.method}:${params.turnId || params.turn?.id || ''}`, event);

@@ -96,4 +96,20 @@ test('archive snapshots, restore, desktop idle and cancelled history stay consis
   assert.equal(result.projects.find(p=>p.id===hiddenOldId).hidden,false);
   assert.equal(result.projects.find(p=>p.id===hiddenOldId).sessionCount,3);
   assert.equal(result.sessions.some(s=>s.threadId==='extra'),true);
+
+  const copy={...migrated,id:'desktop-game-copy'};
+  const split=[moved[0],{...moved[1],relayProject:copy},mappedHidden];
+  await runner({type:'thread_list',threads:split,complete:true,observedAt:13000});
+  const copyId=(await snapshot()).projects.find(project=>project.desktopProject?.id===copy.id).id;
+  const patch=body=>fetch(base+'/api/projects',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  await patch({deviceId:'local',projectOrder:[copyId,stableId],visibilityChanges:[{id:stableId,hidden:true}]});
+  const merged=split.map(thread=>thread.relayProject?.name==='Game' ? {...thread,relayProject:{...migrated,aliases:[copy.id]}} : thread);
+  await runner({type:'thread_list',threads:merged,complete:true,observedAt:14000});
+  result=await snapshot();
+  assert.equal(result.projects.filter(project=>project.name==='Game').length,1);
+  assert.equal(result.sessions.filter(session=>session.projectId===stableId).length,2,'a visible duplicate keeps the combined project visible');
+  assert.deepEqual(result.devices.find(device=>device.id==='local').projectOrder,[stableId]);
+  await patch({deviceId:'local',visibilityChanges:[{id:stableId,hidden:true}]});
+  await runner({type:'thread_list',threads:merged.map(thread=>({...thread,updatedAt:22})),complete:true,observedAt:15000});
+  assert.equal((await snapshot()).projects.find(project=>project.id===stableId).hidden,true);
 });

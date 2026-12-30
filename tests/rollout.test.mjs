@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, appendFile, rm, utimes } from 'node:fs/promises';
+import { zstdCompressSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import { RolloutReader, compactHistoryItems } from '../src/rollout.mjs';
@@ -178,4 +179,100 @@ test('recent window keeps whole turns and older counts; payload clipping keeps r
   const compact = compactHistoryItems(oversized, 200000);
   assert.deepEqual(compact.map(item => item.id), oversized.map(item => item.id));
   assert.ok(Buffer.byteLength(JSON.stringify(compact)) < 200000);
+});
+
+test('compressed .jsonl.zst rollouts are read, cached when unchanged, and re-read when updated', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-zst-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'rollout-compressed.jsonl.zst');
+  const first = lines([start('t1'), user('t1', '压缩请求一'), reply('t1', 'final_answer', '压缩回复一'), end('t1')]);
+  await writeFile(file, zstdCompressSync(Buffer.from(first, 'utf8')));
+  const t0 = new Date('2026-12-01T00:00:00.000Z');
+  await utimes(file, t0, t0);
+  const reader = new RolloutReader(5);
+  let history = await reader.read([file]);
+  assert.equal(history.turnCount, 1);
+  assert.equal(history.items.find(item => item.role === 'user')?.text, '压缩请求一');
+  const bytesAfterFirst = reader.bytesRead;
+  history = await reader.read([file]);
+  assert.equal(reader.bytesRead, bytesAfterFirst);
+  const second = first + lines([start('t2'), user('t2', '压缩请求二'), reply('t2', 'final_answer', '压缩回复二'), end('t2')]);
+  await writeFile(file, zstdCompressSync(Buffer.from(second, 'utf8')));
+  const t1 = new Date('2026-12-01T00:05:00.000Z');
+  await utimes(file, t1, t1);
+  history = await reader.read([file]);
+  assert.equal(history.turnCount, 2);
+  assert.equal(history.items.find(item => item.turnId === 't2' && item.role === 'user')?.text, '压缩请求二');
+  assert.ok(reader.bytesRead > bytesAfterFirst);
+});
+
+test('tailOnly reads only the tail of large rollouts, skips huge compacted lines, and extracts settings and token usage', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-tail-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'huge.jsonl');
+  const padding = JSON.stringify({ type: 'compacted', timestamp, payload: { message: '', replacement_history: 'x'.repeat(250_000) } }) + '\n';
+  const oldTurn = lines([start('old-t'), user('old-t', '旧消息'), reply('old-t', 'final_answer', '旧回复'), end('old-t')]);
+  const bigChunk = padding.repeat(36); // ~9 MB of compacted records
+  const tailEntries = lines([
+    { type: 'turn_context', timestamp, payload: { model: 'gpt-6.3-astra', effort: 'high' } },
+    record({ type: 'token_count', info: { last_token_usage: { total_tokens: 500 }, model_context_window: 10000 } }),
+    ...Array.from({ length: 6 }, (_, i) => [start(`tail-${i}`), user(`tail-${i}`, `尾请求${i}`), reply(`tail-${i}`, 'final_answer', `尾回复${i}`), end(`tail-${i}`)]).flat()
+  ]);
+  await writeFile(file, oldTurn + bigChunk + tailEntries);
+
+  const tailReader = new RolloutReader(5);
+  const tailResult = await tailReader.read([file], { tailOnly: true, tailBytes: 4 * 1024 * 1024 });
+  assert.ok(tailReader.bytesRead < 5 * 1024 * 1024, `expected <5MB read, got ${tailReader.bytesRead}`);
+  assert.equal(tailResult.settings.model, 'gpt-6.3-astra');
+  assert.equal(tailResult.settings.effort, 'high');
+  assert.equal(tailResult.tokenUsage.usedPercent, 5);
+  assert.equal(tailResult.turns.at(-1).id, 'tail-5');
+
+  const bytesBeforeAppend = tailReader.bytesRead;
+  await appendFile(file, lines([start('tail-6'), user('tail-6', '新增'), reply('tail-6', 'final_answer', '新答'), end('tail-6')]));
+  const appended = await tailReader.read([file], { tailOnly: true, tailBytes: 4 * 1024 * 1024 });
+  assert.ok(tailReader.bytesRead - bytesBeforeAppend < 4096);
+  assert.equal(appended.turns.at(-1).id, 'tail-6');
+
+  // Non-tailOnly read on >8MB file also uses tail-seek to recover the last maxTurns quickly
+  const normalReader = new RolloutReader(5);
+  const normalResult = await normalReader.read([file]);
+  assert.ok(normalReader.bytesRead <= 8 * 1024 * 1024 + 1024);
+  assert.equal(normalResult.turns.length, 5);
+  assert.equal(normalResult.turns.at(-1).id, 'tail-6');
+  assert.equal(normalResult.items.find(item => item.turnId === 'tail-6' && item.role === 'user')?.text, '新增');
+});
+
+test('tailOnly and useTailSeek skip oversized .jsonl.zst archives without decompressing while non-tailOnly still reads them', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'relay-zst-skip-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const earlierZst = path.join(dir, 'earlier.jsonl.zst');
+  const zstPayload = lines(Array.from({ length: 12 }, (_, i) => [start(`z-${i}`), user(`z-${i}`, `压缩旧消息${i}-${'x'.repeat(200)}`), reply(`z-${i}`, 'final_answer', `压缩回复${i}`), end(`z-${i}`)]).flat());
+  await writeFile(earlierZst, zstdCompressSync(Buffer.from(zstPayload, 'utf8')));
+
+  // Single .jsonl.zst exceeding tailBytes: skipped when tailOnly=true, read normally when tailOnly=false
+  const skipReader = new RolloutReader(5);
+  const skipRes = await skipReader.read([earlierZst], { tailOnly: true, tailBytes: 128 });
+  assert.equal(skipReader.bytesRead, 0);
+  assert.equal(skipRes.turnCount, 0);
+
+  const fullReader = new RolloutReader(5);
+  const fullRes = await fullReader.read([earlierZst]);
+  assert.ok(fullReader.bytesRead > 0);
+  assert.equal(fullRes.turnCount, 12);
+  assert.equal(fullRes.turns.at(-1).id, 'z-11');
+
+  // Earlier .jsonl.zst + >8MB plain tail file: earlier .zst is skipped without decompression
+  const bigLast = path.join(dir, 'last.jsonl');
+  const pad = JSON.stringify({ type: 'compacted', timestamp, payload: { message: '', replacement_history: 'y'.repeat(250_000) } }) + '\n';
+  await writeFile(bigLast, pad.repeat(36) + lines([
+    { type: 'turn_context', timestamp, payload: { model: 'gpt-6.3-astra', effort: 'low' } },
+    start('last-1'), user('last-1', '最新请求'), reply('last-1', 'final_answer', '最新回复'), end('last-1')
+  ]));
+  const comboReader = new RolloutReader(5);
+  const comboRes = await comboReader.read([earlierZst, bigLast], { tailOnly: true, tailBytes: 4 * 1024 * 1024 });
+  assert.ok(comboReader.bytesRead < 5 * 1024 * 1024);
+  assert.equal(comboRes.settings.model, 'gpt-6.3-astra');
+  assert.equal(comboRes.turns.some(t => t.id.startsWith('z-')), false);
+  assert.equal(comboRes.turns.at(-1).id, 'last-1');
 });

@@ -72,3 +72,35 @@ test('date queries include the start, exclude the next midnight and never rescan
   await reader.read();assert.equal((await reader.query({from:end,to:end+86400000})).totalTokens,100);
   await assert.rejects(reader.query({from:end,to:start}),/范围无效/);
 });
+
+test('time-series summaries return hourly and daily continuous slots matching exact totals and calls',async t=>{
+  const f=await fixture(t);
+  const baseDay=Date.parse('2026-10-14T16:00:00Z'); // 2026-10-15 00:00 UTC+8 (tzOffset=-480)
+  const dayEnd=baseDay+86_400_000;
+  const weekEnd=baseDay+7*86_400_000;
+  const log=context('gpt-6.3-astra','t1')
+    +usage(100,100,baseDay+3_600_000*2)
+    +usage(250,150,baseDay+3_600_000*2+10_000)
+    +usage(300,50,baseDay+86_400_000*3+3_600_000*9);
+  await writeFile(path.join(f.sessions,'series.jsonl'),log);
+  const reader=f.create();
+  const all=await reader.read();
+  assert.equal(all.series.resolution,'day');
+  assert.equal(all.series.points.reduce((s,p)=>s+p.totalTokens,0),all.totalTokens);
+  assert.equal(all.series.points.reduce((s,p)=>s+p.calls,0),all.calls);
+
+  const hourly=await reader.query({from:baseDay,to:dayEnd},{tzOffsetMinutes:-480});
+  assert.equal(hourly.series.resolution,'hour');
+  assert.equal(hourly.series.points.length,24);
+  assert.equal(hourly.series.points[2].totalTokens,250);
+  assert.equal(hourly.series.points[2].calls,2);
+  assert.equal(hourly.series.points.reduce((s,p)=>s+p.totalTokens,0),250);
+
+  const weekly=await reader.query({from:baseDay,to:weekEnd},{tzOffsetMinutes:-480});
+  assert.equal(weekly.series.resolution,'day');
+  assert.equal(weekly.series.points.length,7);
+  assert.equal(weekly.series.points[0].totalTokens,250);
+  assert.equal(weekly.series.points[3].totalTokens,50);
+  assert.equal(weekly.series.points.reduce((s,p)=>s+p.totalTokens,0),300);
+  assert.equal(weekly.series.points.reduce((s,p)=>s+p.calls,0),3);
+});

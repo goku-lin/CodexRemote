@@ -33,6 +33,7 @@ $script:managerNode = if ($ConnectorHome) { Join-Path $ProjectRoot 'runtime\node
     <TextBlock Text="外网访问需先安装并登录 Tailscale；配置和连接恢复均可在这里完成。" Foreground="#9CA7B5" Margin="0,0,0,14"/>
     <GroupBox Header="账号切换"><StackPanel><TextBlock x:Name="AccountSwitcherHint" Text="正在检查本机账号工具…" Foreground="#AAB5C4" Margin="0,0,0,10"/><Button x:Name="AccountSwitcherBtn" Content="打开账号切换" HorizontalAlignment="Left"/><TextBlock Text="切换时会重启 Codex 并中断桌面任务；Relay 保持运行，随后通过原生入口恢复远程接管。" Foreground="#9CA7B5"/></StackPanel></GroupBox>
     <GroupBox Header="版本与更新"><StackPanel><TextBlock x:Name="VersionText" Text="正在读取版本…" Margin="0,0,0,12"/><WrapPanel><Button x:Name="CheckUpdateBtn" Content="检查更新"/><Button x:Name="InstallUpdateBtn" Content="更新应用"/></WrapPanel><TextBlock x:Name="UpdateHint" Text="检查新版后可查看说明并选择安装；有任务运行时暂缓。" Foreground="#9CA7B5"/><TextBox x:Name="ReleaseNotes" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="200" VerticalScrollBarVisibility="Auto" Visibility="Collapsed" Margin="0,10,0,0" Padding="10" Background="#181D23" Foreground="#E6E8EC" BorderBrush="#434B56"/></StackPanel></GroupBox>
+    <GroupBox x:Name="HubLinkGroup" Header="主电脑互联（双模）"><StackPanel><TextBlock x:Name="HubLinkStatus" Text="独立模式：填入主电脑 8 位连接码即可汇总到同一个页面。" Foreground="#AAB5C4" Margin="0,0,0,10"/><WrapPanel Margin="0,0,0,6"><TextBlock Text="连接码" VerticalAlignment="Center" Margin="0,0,8,10"/><TextBox x:Name="HubLinkCode" Width="120" MaxLength="8" Margin="0,0,14,10"/><TextBlock Text="主电脑地址" VerticalAlignment="Center" Margin="0,0,8,10"/><TextBox x:Name="HubLinkServer" Width="260" Margin="0,0,14,10"/><Button x:Name="HubLinkBtn" Content="连接主电脑" Background="#3C6155"/><Button x:Name="HubUnlinkBtn" Content="断开互联" Visibility="Collapsed"/></WrapPanel><TextBlock Text="主电脑地址会自动带出局域网地址；配对后会自动保存局域网与 Tailscale 外网备用地址，确认后短暂重启本机服务即生效。" Foreground="#9CA7B5"/></StackPanel></GroupBox>
    </StackPanel></ScrollViewer></TabItem>
    <TabItem Header="插件与执行器"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <StackPanel><TextBlock Text="本机委派执行器" FontSize="20" FontWeight="SemiBold"/><TextBlock Text="Claude Code、DSH 及模型路由。这里控制后续委派调用，不会结束正在运行的子任务。" Foreground="#9CA7B5" Margin="0,8,0,16"/></StackPanel>
@@ -68,7 +69,7 @@ $script:managerLastStatus = [DateTime]::UtcNow.AddSeconds(-20)
 $script:managerClosing = $false
 $script:managerVerifyStarted = [DateTime]::UtcNow
 $script:managerVerificationError = $null
-$script:managerControls = @('StartDesktopBtn','StartServiceBtn','CheckUpdateBtn','InstallUpdateBtn','ExternalBtn','RecoverBtn','RestartBtn','EnableExecutorBtn','DisableExecutorBtn','RefreshBtn','AccountSwitcherBtn')
+$script:managerControls = @('StartDesktopBtn','StartServiceBtn','CheckUpdateBtn','InstallUpdateBtn','HubLinkBtn','HubUnlinkBtn','ExternalBtn','RecoverBtn','RestartBtn','EnableExecutorBtn','DisableExecutorBtn','RefreshBtn','AccountSwitcherBtn')
 function Write-ManagerLog([string]$text) {
   $box = Ui 'ActivityLog'
   $lines = @($box.Text -split "`r?`n" | Select-Object -Last 70)
@@ -109,7 +110,23 @@ function Render-ManagerStatus($value) {
   }
   (Ui 'HealthRows').ItemsSource = $rows
   (Ui 'AccountSwitcherHint').Text=if ($value.accountSwitcher.available) { if ($value.accountSwitcher.integrated) {'已兼容本机账号切换工具；桌面原有 switch.bat 入口也可继续使用。'} else {'发现桌面 Codex 账号工具，打开时自动连接原生启动入口。'} } else {'未找到桌面 Codex 文件夹中的 codex-switch.ps1；账号文件不会通过 OTA 复制。'}
-  (Ui 'VersionText').Text = '管理程序：' + $value.managerVersion + "`n远程服务：" + $value.version + "`n桌面 CLI（上次核对）：" + $(if ($value.cliVersion) {$value.cliVersion} else {'下次原生启动时自动核对'})
+  $integrationLine = if ($value.integration) {
+    "`n免启动器：直连 Codex " + $(if ($value.integration.directCodexReady) {'已启用'} else {'未启用'}) + ' · 开机自启 ' + $(if ($value.integration.autoStartReady) {'已启用'} else {'未启用'})
+  } else { '' }
+  (Ui 'VersionText').Text = '管理程序：' + $value.managerVersion + "`n远程服务：" + $value.version + "`n桌面 CLI（上次核对）：" + $(if ($value.cliVersion) {$value.cliVersion} else {'下次原生启动时自动核对'}) + $integrationLine
+  if ($value.hubLink) {
+    if ($value.hubLink.linked) {
+      (Ui 'HubLinkStatus').Text = '已连接主电脑：' + $value.hubLink.name + ' → ' + ($value.hubLink.servers -join '、')
+      (Ui 'HubUnlinkBtn').Visibility = 'Visible'
+      (Ui 'HubUnlinkBtn').IsEnabled = $true
+    } else {
+      (Ui 'HubLinkStatus').Text = '当前为独立模式。输入主电脑生成的 8 位连接码即可双模汇总。'
+      (Ui 'HubUnlinkBtn').Visibility = 'Collapsed'
+      if (-not (Ui 'HubLinkServer').Text -and $value.hubLink.suggestedUrls -and $value.hubLink.suggestedUrls.Count -gt 0) {
+        (Ui 'HubLinkServer').Text = [string]$value.hubLink.suggestedUrls[0]
+      }
+    }
+  }
   $selected = (Ui 'ExecutorsGrid').SelectedItem.id
   (Ui 'ExecutorsGrid').ItemsSource = @($value.executors.providers)
   if ($selected) { foreach ($row in (Ui 'ExecutorsGrid').Items) { if ($row.id -eq $selected) { (Ui 'ExecutorsGrid').SelectedItem = $row; break } } }
@@ -135,6 +152,20 @@ function Open-ManagerPath([string]$path) {
 })
 (Ui 'CheckUpdateBtn').Add_Click({ Manager-Request @{action='check-update'} })
 (Ui 'InstallUpdateBtn').Add_Click({ if (Confirm-Network '将检查并更新应用；有运行任务时会暂缓。') { Manager-Request @{action='update';confirmNetwork=$true} } })
+(Ui 'HubLinkBtn').Add_Click({
+  $code = ((Ui 'HubLinkCode').Text -replace '\s','')
+  if ($code -notmatch '^\d{8}$') { Write-ManagerLog '请输入主电脑生成的 8 位数字连接码。'; return }
+  $server = (Ui 'HubLinkServer').Text.Trim()
+  if (Confirm-Network '将连回主电脑并切换为双模运行（保留本机独立入口），随后短暂重启本机服务。') {
+    (Ui 'HubLinkCode').Clear()
+    Manager-Request @{action='hub-link';code=$code;server=$server;confirmNetwork=$true}
+  }
+})
+(Ui 'HubUnlinkBtn').Add_Click({
+  if (Confirm-Network '将断开与主电脑的双模互联并恢复纯独立模式，随后短暂重启本机服务。') {
+    Manager-Request @{action='hub-unlink';confirmNetwork=$true}
+  }
+})
 (Ui 'RecoverBtn').Add_Click({ if (Confirm-Network '将恢复远程入口，不重启 Codex。') { Manager-Request @{action='recover';confirmNetwork=$true} } })
 (Ui 'ExternalBtn').Add_Click({ if (Confirm-Network '将配置此电脑的 Tailscale 外网访问。') { Manager-Request @{action='configure-external';confirmNetwork=$true} } })
 (Ui 'OpenLogsBtn').Add_Click({ Open-ManagerPath $script:managerData })
@@ -164,7 +195,7 @@ function Open-ManagerPath([string]$path) {
   }
 })
 if (-not $ConnectorHome) {
-  (Ui 'CheckUpdateBtn').Content='查看本机发布版本'; (Ui 'InstallUpdateBtn').Visibility='Collapsed'
+  (Ui 'CheckUpdateBtn').Content='查看本机发布版本'; (Ui 'InstallUpdateBtn').Visibility='Collapsed'; (Ui 'HubLinkGroup').Visibility='Collapsed'
   (Ui 'UpdateHint').Text='这里使用本机工作目录。到“重启与恢复”选择仅重启服务，即可加载本机现有代码。Codex 更新后的安装路径由启动器自动识别。'
 } else { (Ui 'UpdateHint').Text='更新源离线时继续使用已有版本；仍有运行任务或待处理请求时暂缓安装。' }
 $script:managerTimer = New-Object Windows.Threading.DispatcherTimer
@@ -173,8 +204,11 @@ $script:managerTimer.Add_Tick({
   if ($script:managerTask -and $script:managerTask.Process.HasExited -and $script:managerTask.Output.IsCompleted -and $script:managerTask.Error.IsCompleted) {
     $task=$script:managerTask; $script:managerTask=$null
     try {
-      $value=$task.Output.Result.Trim() | ConvertFrom-Json
-      if (-not $value.ok) { throw $value.error }
+      $rawOut = $task.Output.Result.Trim()
+      $rawErr = $task.Error.Result.Trim()
+      if (-not $rawOut) { throw $(if ($rawErr) { $rawErr } else { '管理后台未返回结果（退出码 ' + $task.Process.ExitCode + '）。' }) }
+      $value = $rawOut | ConvertFrom-Json
+      if (-not $value.ok) { throw $(if ($value.error) { [string]$value.error } else { '操作失败，未返回具体原因。' }) }
       if ($task.Action -eq 'status') { Render-ManagerStatus $value.result; $script:managerLastStatus=[DateTime]::UtcNow; if ($VerifyStatusOnly) { $script:managerVerifyComplete=$true } }
       else {
         Write-ManagerLog $value.result.message

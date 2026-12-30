@@ -26,6 +26,6 @@ export function runtimeNotice(method, params = {}, at = 0) {
 
 export function composerModelLabel(settings) {
   const name = (settings.model?.displayName || settings.model?.model || '').replace(/-(Sol|Astra|Luna|Terra)$/, ' $1');
-  const labels = {none:'无',minimal:'最少',low:'低',medium:'中',high:'高',xhigh:'极高',max:'Max',ultra:'Ultra'};
+  const labels = {none:'无',minimal:'最少',low:'低',medium:'中',high:'高',xhigh:'极高',max:'Max',ultra:'Ultra',persistent:'Persistent'};
   return name ? `${name}${settings.effort ? ' ' + (labels[settings.effort] || settings.effort) : ''}` : '选择模型';
 }

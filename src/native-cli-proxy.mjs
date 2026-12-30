@@ -1,22 +1,42 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { NativeDesktopHost, readFrames } from './native-desktop-channel.mjs';
+import { installedDesktopRoot, refreshDesktopRuntime } from './native-desktop-runtime.mjs';
 
 // Launched by the configured CLI shim. Other CLI subcommands pass through.
-const config = JSON.parse(await readFile(process.argv[2], 'utf8'));
+const configFile = process.argv[2];
+const config = JSON.parse(await readFile(configFile, 'utf8'));
 const args = process.argv.slice(3);
 const desktop = args.includes('app-server') && args.includes('--analytics-default-enabled') &&
   !args.some(value => ['daemon', 'proxy', 'generate-ts', 'generate-json-schema'].includes(value));
-const env = { ...process.env, CODEX_CLI_PATH: config.cliPath };
+
+async function resolveCliPath(file, current, isDesktop) {
+  let cliPath = current.cliPath;
+  const isWindowsApps = /[\\/]WindowsApps[\\/]OpenAI\.Codex_/i.test(String(cliPath || ''));
+  if (process.platform === 'win32' && (!cliPath || !existsSync(cliPath) || (isDesktop && isWindowsApps))) {
+    try {
+      const updated = await refreshDesktopRuntime(file, await installedDesktopRoot());
+      cliPath = updated.cliPath;
+    } catch {
+      if (!cliPath || !existsSync(cliPath)) throw new Error('未能定位当前 Codex 桌面的运行程序。');
+    }
+  }
+  return cliPath;
+}
+
+const cliPath = await resolveCliPath(configFile, config, desktop);
+const env = { ...process.env, CODEX_CLI_PATH: cliPath };
 if (!desktop) {
-  const child = spawn(config.cliPath, args, { env, windowsHide: true, stdio: 'inherit' });
+  const child = spawn(cliPath, args, { env, windowsHide: true, stdio: 'inherit' });
   child.on('error', error => { console.error(error.message); process.exitCode = 1; });
   child.on('exit', code => { process.exitCode = code ?? 1; });
 } else {
-  const core = spawn(config.cliPath, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  const core = spawn(cliPath, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const host = new NativeDesktopHost({
     endpointFile: config.endpointFile,
+    ...(config.policyFile ? { policyFile: config.policyFile } : {}),
     writeCore: message => core.stdin.write(JSON.stringify(message) + '\n'),
     writeDesktop: message => process.stdout.write(JSON.stringify(message) + '\n')
   });

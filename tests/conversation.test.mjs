@@ -15,6 +15,7 @@ import {TimelineViewport} from '../public/timeline-scroll.js';
 import {turnControls,turnInput} from '../public/turn-controls.js';
 import {approvalChoices} from '../public/native-requests.js';
 import {ImageUploads} from '../public/uploads.js';
+import {LocalImages} from '../public/local-images.js';
 import {selectableModels,preferredModel} from '../public/model-preferences.js';
 import {DirectConnections,requestDevice,peerResponse} from '../public/direct-connection.js';
 import {sessionChoices,effectiveSettings,effortLabels,projectsForDevice} from '../public/composer-settings.js';
@@ -34,10 +35,27 @@ import {unreadSessions,nextUnreadSession,pendingSessions,nextPendingSession} fro
 import {isLocalHtml,isLocalDocument,htmlPreviewUrl,htmlLinkMatches} from '../public/html-links.js';
 import {ResumeCache,resumeSnapshot} from '../public/resume-cache.js';
 import {connectionExperience} from '../public/connection-state.js';
+import {buildEffortFxHtml,codexPermIconSvg} from '../public/effort-fx.js';
+import {enhanceFileLinkHtml,fileExtPillHtml,CHEVRON_DOWN_SVG,formatWorkedDurationZh} from '../public/t3-timeline.js';
+import {syncCitationHighlights} from '../public/t3-sidechat.js';
+import {createCodexThreadFind} from '../public/codex-thread-find.js';
+import {createCodexThreadMenu} from '../public/codex-thread-menu.js';
+import {createNewThreadPalette} from '../public/codex-new-thread-palette.js';
+import {createCodexT3Handoff} from '../public/codex-t3-handoff.js';
+import {workingElapsedZh} from '../public/project-badge.js';
+import {resolveWorkingSince,partitionAndSortCodexFeed} from '../public/codex-feed-sort.js';
+import {createSidebarFlipAnimator,createThreadUndoManager,createActionSweepController,pickNextActiveAfterSettle} from '../public/codex-sidebar-ux.js';
+import {classifyNoticeChimeKind,createChimePlayer} from '../public/codex-chime.js';
+import {PROSE_SIZE_STEPS,CODE_SIZE_STEPS,createPromptHistory,shouldFoldLargePaste,nextPastedTextName,formatPastedTextStats,serializePastedTextsIntoPrompt,buildMarkdownFilename,triggerMarkdownDownload,createReadingPreferences} from '../public/codex-input-reading.js';
+import {formatSnoozeCountdownZh,computeSnoozeOptions} from '../public/codex-snooze.js';
+import {createRecentSearches,createQuickSwitcher} from '../public/codex-quick-switcher.js';
+import {renderT3HistoryUsageHtml,bindHistoryUsageInteractions} from '../public/codex-usage-view.js';
+import {activeSidebarDevices,resolveDeviceFilter,buildDeviceTabsHtml,formatRemoteDeviceBadgeHtml,buildDirectPeerEvent,formatSidebarStatus} from '../public/codex-multi-device.js';
+import {renderVisualizeCardHtml,mountVisualizeHost} from '../public/codex-visualize.js';
 
 const fullSource = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import[^\n]+\n/gm, '');
 const source = fullSource.split("$('newTaskBtn').onclick")[0];
-const ui = vm.createContext({ localStorage: { getItem: () => null }, console, runtimeNotice, composerModelLabel, normalizeQuestions, Drafts, LiveConnection, sessionIndicator, codexSettingsLabel, canMarkSessionRead,projectCounts,quotaWindowName,compactTokens,TokenRateTracker,usagePeriod,usageRangeKey,TimelineViewport,turnControls,turnInput,approvalChoices,ImageUploads,selectableModels,preferredModel,DirectConnections,requestDevice,peerResponse,sessionChoices,effectiveSettings,effortLabels,projectsForDevice,applyHistoryUpdate,HistoryPreloader,TextRenderCache,MediaCards,mediaKind,searchSessions,sessionSearchActive,sessionFilterLabels,sessionAttention,attentionLabel,TaskNotices,ProjectOrder,ProjectManagement,ProjectSorter,validateComputerName,unreadSessions,nextUnreadSession,pendingSessions,nextPendingSession,isLocalHtml,isLocalDocument,htmlPreviewUrl,htmlLinkMatches,contextFromText,performanceSettings,itemTiming,commandTiming,ResumeCache,resumeSnapshot,connectionExperience });
+const ui = vm.createContext({ localStorage: { getItem: () => null }, console, runtimeNotice, composerModelLabel, normalizeQuestions, Drafts, LiveConnection, sessionIndicator, codexSettingsLabel, canMarkSessionRead,projectCounts,quotaWindowName,compactTokens,TokenRateTracker,usagePeriod,usageRangeKey,TimelineViewport,turnControls,turnInput,approvalChoices,ImageUploads,LocalImages,selectableModels,preferredModel,DirectConnections,requestDevice,peerResponse,sessionChoices,effectiveSettings,effortLabels,projectsForDevice,applyHistoryUpdate,HistoryPreloader,TextRenderCache,MediaCards,mediaKind,searchSessions,sessionSearchActive,sessionFilterLabels,sessionAttention,attentionLabel,TaskNotices,ProjectOrder,ProjectManagement,ProjectSorter,validateComputerName,unreadSessions,nextUnreadSession,pendingSessions,nextPendingSession,isLocalHtml,isLocalDocument,htmlPreviewUrl,htmlLinkMatches,contextFromText,performanceSettings,itemTiming,commandTiming,ResumeCache,resumeSnapshot,connectionExperience,buildEffortFxHtml,codexPermIconSvg,enhanceFileLinkHtml,fileExtPillHtml,CHEVRON_DOWN_SVG,formatWorkedDurationZh,syncCitationHighlights,createCodexThreadFind,createCodexThreadMenu,createNewThreadPalette,createCodexT3Handoff,workingElapsedZh,resolveWorkingSince,partitionAndSortCodexFeed,createSidebarFlipAnimator,createThreadUndoManager,createActionSweepController,pickNextActiveAfterSettle,classifyNoticeChimeKind,createChimePlayer,PROSE_SIZE_STEPS,CODE_SIZE_STEPS,createPromptHistory,shouldFoldLargePaste,nextPastedTextName,formatPastedTextStats,serializePastedTextsIntoPrompt,buildMarkdownFilename,triggerMarkdownDownload,createReadingPreferences,formatSnoozeCountdownZh,computeSnoozeOptions,createRecentSearches,createQuickSwitcher,renderT3HistoryUsageHtml,bindHistoryUsageInteractions,resolveDeviceFilter,buildDeviceTabsHtml,formatRemoteDeviceBadgeHtml,activeSidebarDevices,buildDirectPeerEvent,formatSidebarStatus,renderVisualizeCardHtml,mountVisualizeHost });
 vm.runInContext(source, ui);
 const invoke = (name, ...args) => ui[name](...args);
 
@@ -195,7 +213,7 @@ test('a capacity error is displayed once with useful recovery guidance; a differ
 test('long running process groups render the newest window and earlier operations remain accessible',()=>{
   const items=Array.from({length:600},(_,index)=>({id:'operation-'+index,type:'commandExecution',command:'echo operation-'+index}));
   let html=invoke('renderLiveProcessGroup',items,'resource-test');
-  assert.match(html,/已执行 600 条命令/);assert.equal((html.match(/class="process-item"/g) || []).length,0);
+  assert.match(html,/已运行 600 条命令/);assert.equal((html.match(/class="process-item"/g) || []).length,0);
   vm.runInContext("state.openDetailKeys.add('resource-test:group')",ui);
   html=invoke('renderLiveProcessGroup',items,'resource-test');
   assert.equal((html.match(/class="process-item"/g) || []).length,200);
@@ -261,10 +279,11 @@ test('sidebar conversations expand by five or all, collapse, and remember each p
   }
 });
 
-test('combined project management preserves display choices while sorting and leaves the current chat and disclosures intact',()=>{
-  const saved=new Map(['syncHtml','renderSessions','api'].map(name=>[name,ui[name]])),previousDocument=ui.document;
-  const list={innerHTML:'',querySelectorAll:selector=>buttons.get(selector) || []},sidebar={innerHTML:''},buttons=new Map();
-  ui.document={getElementById:id=>id==='projectChoices' ? list : id==='projectList' ? sidebar : null,querySelectorAll:()=>[]};
+test('combined project management preserves display choices while sorting and leaves the current chat and disclosures intact',async()=>{
+  const saved=new Map(['syncHtml','renderSessions','render','api'].map(name=>[name,ui[name]])),previousDocument=ui.document;
+  const list={innerHTML:'',classList:{remove(){}},querySelectorAll:selector=>buttons.get(selector) || []},sidebar={innerHTML:''},buttons=new Map(),requests=[];
+  const elements={projectChoices:list,projectList:sidebar,saveProjectsBtn:{},projectError:{},projectModal:{classList:{add(){}}}};
+  ui.document={getElementById:id=>elements[id] || null,querySelectorAll:()=>[]};
   ui.syncHtml=(node,html)=>{
     node.innerHTML=html;if(node!==list)return;buttons.clear();
     for(const attribute of ['project-enabled','project-drag']){
@@ -272,8 +291,9 @@ test('combined project management preserves display choices while sorting and le
       buttons.set(`[data-${attribute}]`,[...html.matchAll(new RegExp(`data-${attribute}="([^"]+)"`,'g'))].map(match=>({dataset:{[key]:match[1]},focus(){}})));
     }
   };
-  ui.renderSessions=()=>invoke('renderProjects');ui.api=()=>assert.fail('sorting must not request history or send a command');
-  vm.runInContext("var orderUiSaved={sessions:state.sessions,selected:state.selectedDeviceId,active:state.activeSessionId,collapsed:state.collapsedProjects,manager:projectManager,sorter:projectSorter,orders:projectOrder.devices};state.sessions=['a','b','c'].map((id,i)=>({id,projectId:'p:'+id,projectName:id,deviceId:'local',status:'done',updatedAt:30-i}));state.selectedDeviceId='local';state.activeSessionId='a';state.collapsedProjects=new Set(['p:b']);projectOrder.devices=new Map()",ui);
+  ui.renderSessions=ui.render=()=>invoke('renderProjects');
+  ui.api=async(url,options)=>{assert.equal(url,'/api/projects');assert.equal(options.method,'PATCH');const body=JSON.parse(options.body);requests.push(body);return {projectOrder:body.projectOrder};};
+  vm.runInContext("var orderUiSaved={sessions:state.sessions,selected:state.selectedDeviceId,active:state.activeSessionId,collapsed:state.collapsedProjects,manager:projectManager,sorter:projectSorter,orders:projectOrder.devices,request:projectManagerRequest,settings:projectSettingsAvailable};state.sessions=['a','b','c'].map((id,i)=>({id,projectId:'p:'+id,projectName:id,deviceId:'local',status:'done',updatedAt:30-i}));state.selectedDeviceId='local';state.activeSessionId='a';state.collapsedProjects=new Set(['p:b']);projectOrder.devices=new Map();projectSettingsAvailable=true",ui);
   const ids=()=>[...sidebar.innerHTML.matchAll(/data-project="([^"]+)"/g)].map(match=>match[1]);
   const draftIds=()=>[...list.innerHTML.matchAll(/data-project-enabled="([^"]+)"/g)].map(match=>match[1]);
   try{
@@ -287,11 +307,17 @@ test('combined project management preserves display choices while sorting and le
     sorter.onMove('p:a',0);assert.deepEqual(draftIds(),['p:a','p:c','p:b']);
     sorter.onMove('p:a',1);assert.deepEqual(draftIds(),['p:c','p:a','p:b']);
     invoke('renderProjects');assert.deepEqual(ids(),['p:a','p:b','p:c'],'sorting is a draft until Save');
-    vm.runInContext('projectManager.commit(projectOrder)',ui);invoke('renderProjects');assert.deepEqual(ids(),['p:c','p:a','p:b']);
+    assert.equal(requests.length,0);
+    const restored=buttons.get('[data-project-enabled]').find(item=>item.dataset.projectEnabled==='p:a');restored.checked=true;restored.onchange();
+    // The Save button can be the first usable event after a touch preview.
+    sorter.drag={row:{classList:{remove(){}}},active:true,id:'p:b',original:2,index:0};
+    await invoke('saveProjects');
+    assert.deepEqual(requests,[{deviceId:'local',projectOrder:['p:b','p:c','p:a'],visibilityChanges:[]}]);
+    assert.deepEqual(ids(),['p:b','p:c','p:a']);
     assert.match(sidebar.innerHTML,/data-project="p:b" aria-expanded="false"/);assert.match(sidebar.innerHTML,/data-project="p:a" aria-expanded="true"/);
     assert.equal(vm.runInContext('state.activeSessionId',ui),'a');
   }finally{
-    vm.runInContext('state.sessions=orderUiSaved.sessions;state.selectedDeviceId=orderUiSaved.selected;state.activeSessionId=orderUiSaved.active;state.collapsedProjects=orderUiSaved.collapsed;projectManager=orderUiSaved.manager;projectSorter=orderUiSaved.sorter;projectOrder.devices=orderUiSaved.orders',ui);
+    vm.runInContext('state.sessions=orderUiSaved.sessions;state.selectedDeviceId=orderUiSaved.selected;state.activeSessionId=orderUiSaved.active;state.collapsedProjects=orderUiSaved.collapsed;projectManager=orderUiSaved.manager;projectSorter=orderUiSaved.sorter;projectOrder.devices=orderUiSaved.orders;projectManagerRequest=orderUiSaved.request;projectSettingsAvailable=orderUiSaved.settings',ui);
     ui.document=previousDocument;for(const [name,value] of saved)ui[name]=value;
   }
 });
@@ -560,6 +586,15 @@ test('late date-query responses cannot replace another selected range or the all
     ui.document=previousDocument;for(const [name,value] of saved)ui[name]=value;
   }
 });
+test('complete Mermaid fences open an isolated diagram with escaped source',()=>{
+  const source='flowchart LR\nA["<script>"] --> B["状态"]';
+  const html=invoke('renderMarkdown','```mermaid\n'+source+'\n```');
+  assert.ok(html.includes('/mermaid-view.html#'+encodeURIComponent(source)));
+  assert.match(html,/sandbox="allow-scripts"/);
+  assert.match(html,/<details>.*&lt;script&gt;/s);
+  assert.doesNotMatch(invoke('renderMarkdown','```mermaid\n'+source),/<iframe/);
+});
+
 test('numbered steps retain their explanations and continue across blank lines',()=>{
   const text='具体按这个顺序推进：\n\n'+[
     '1. **确定下一批完整边界。**  \n   核对剩余耗时和依赖。',
@@ -625,15 +660,15 @@ test('history downloads deduplicate unchanged snapshots but expand windows and n
     const loading = invoke('loadSessionHistory', session);
     await invoke('loadSessionHistory', session); release(); await loading;
     await invoke('loadSessionHistory', session);
-    assert.deepEqual(requests, ['/api/sessions/loading/history?maxTurns=5&sync=1']);
+    assert.deepEqual(requests, ['/api/sessions/loading/history?maxTurns=5&sync=1&detail=summary']);
     vm.runInContext("state.timelineLimits.set('loading',10)", ui);
     await invoke('loadSessionHistory', session);
-    assert.equal(requests.at(-1), '/api/sessions/loading/history?maxTurns=10&sync=1');
+    assert.equal(requests.at(-1), '/api/sessions/loading/history?maxTurns=10&sync=1&detail=summary');
     await invoke('loadSessionHistory', session); assert.equal(requests.length, 2);
     session.historyVersion = 'v2'; await invoke('loadSessionHistory', session); assert.equal(requests.length, 3);
     vm.runInContext("state.timelineLimits.set('loading','all')", ui);
     await invoke('loadSessionHistory', session);
-    assert.equal(requests.at(-1), '/api/sessions/loading/history?maxTurns=all&sync=1');
+    assert.equal(requests.at(-1), '/api/sessions/loading/history?maxTurns=all&sync=1&detail=summary');
   } finally {
     ui.api = originalApi; ui.render = originalRender; ui.maybeMarkSessionRead = originalMarkRead;
     vm.runInContext("state.timelineLimits.delete('loading');state.sessions=state.sessions.filter(session=>session.id!=='loading')", ui);
@@ -649,12 +684,12 @@ test('preloading an unopened project waits for server history, fetches five turn
   const oldAttempts=preloader.attempts;preloader.attempts=new Map();
   let renders=0;
   ui.document={hidden:false};ui.render=()=>renders++;ui.maybeMarkSessionRead=()=>{};ui.scheduleRender=()=>{};ui.observeTaskNotices=()=>{};
-  ui.api=async(url,options)=>{calls.push({url,method:options?.method || 'GET'});return options ? {queued:true,historyLoaded:false} : {historyLoaded:true,historyVersion:'ready-v1',events:[{type:'user_message',text:'另一个项目的历史',at:1}],turns:[]};};
+  ui.api=async(url,options)=>{calls.push({url,method:options?.method || 'GET'});return options?.method==='POST' ? {queued:true,historyLoaded:false} : {historyLoaded:true,historyVersion:'ready-v1',events:[{type:'user_message',text:'另一个项目的历史',at:1}],turns:[]};};
   try{
     await preloader.run();assert.deepEqual(calls,[{url:'/api/sessions/warm-other/history',method:'POST'}]);
     assert.equal(vm.runInContext("state.sessions[1].historyRequested",ui),true);
     invoke('applyEvent',{type:'session',id:'warm-other',deviceId:'local',historyLoaded:true,historyVersion:'ready-v1'});
-    await preloader.run();assert.equal(calls.length,2);assert.equal(calls[1].url,'/api/sessions/warm-other/history?maxTurns=5&sync=1');
+    await preloader.run();assert.equal(calls.length,2);assert.equal(calls[1].url,'/api/sessions/warm-other/history?maxTurns=5&sync=1&detail=summary');
     assert.equal(vm.runInContext("state.sessions[1].unread",ui),true);
     assert.equal(vm.runInContext("state.views.has('warm-other')",ui),true);
     assert.equal(renders,0,'warming another conversation must not rebuild the visible conversation');
@@ -773,8 +808,7 @@ test('streamed text and image groups keep their original interleaved positions a
   const check=html=>{
     const positions=['先检查轮廓',encodeURIComponent('image-order:process:first-image'),'再检查配色',encodeURIComponent('image-order:process:second-image'),'最后检查材质'].map(label=>html.indexOf(label));
     assert.ok(positions.every((position,index)=>position>=0 && (!index || position>positions[index-1])));
-    assert.doesNotMatch(html,/<img\b/);
-    assert.equal((html.match(/aria-expanded="false"/g) || []).length,2);
+    assert.equal((html.match(/data-image-gallery="true"/g) || []).length,2);
   };
   check(invoke('renderTurn',turn));
   turn.status='completed';turn.items.push({id:'image-final',type:'agentMessage',phase:'final_answer',text:'检查完成',at:9000});
@@ -790,23 +824,24 @@ test('active turns show progress in order until completion; completed history st
     {id:'v1',type:'imageView',images:[{ref:'file:///C:/test/a.png'}],at:5000},
     {id:'v2',type:'imageView',images:[{ref:'file:///C:/test/b.png'}],at:6000}]};
   const active=invoke('renderTurn',turn);
-  assert.ok(!active.includes('class="turn-history"'));
-  assert.ok(active.indexOf('先读文件') < active.indexOf('已执行 1 条命令'));
-  assert.ok(active.indexOf('已执行 1 条命令') < active.indexOf('再验证图片'));
+  assert.match(active,/t3-work-toggle is-running/);
+  assert.ok(active.indexOf('先读文件') < active.indexOf('已运行 1 条命令'));
+  assert.ok(active.indexOf('已运行 1 条命令') < active.indexOf('再验证图片'));
   assert.doesNotMatch(active,/已运行 node --check/);
   vm.runInContext("state.openDetailKeys.add('visible:process:cmd:group')",ui);
   assert.match(invoke('renderTurn',turn),/已运行 node --check/);
   vm.runInContext("state.openDetailKeys.delete('visible:process:cmd:group')",ui);
-  assert.match(active,/图片 · 2 张/);
-  assert.doesNotMatch(active,/<img\b/);
+  assert.match(active,/data-image-gallery="true"/);
+  assert.match(active,/data-img-count="2"/);
+  assert.doesNotMatch(active,/image-disclosure-toggle/);
   turn.items.push({id:'final',type:'agentMessage',phase:'final_answer',text:'完成检查',at:7000});
   const finalBeforeStatus=invoke('renderTurn',turn);
-  assert.match(finalBeforeStatus,/class="turn-history"/);
+  assert.match(finalBeforeStatus,/class="turn-history t3-work-toggle"/);
   assert.match(finalBeforeStatus,/完成检查/);
   assert.doesNotMatch(finalBeforeStatus,/先读文件|再验证图片|turn-live|data-processing-since/);
   turn.status='completed';turn.completedAt=8000;
   const finished=invoke('renderTurn',turn);
-  assert.match(finished,/上 2 条消息 · 1 条命令/);assert.match(finished,/完成检查/);
+  assert.match(finished,/工作了 7 秒/);assert.match(finished,/完成检查/);
   assert.ok(!finished.includes('先读文件') && !finished.includes('node --check'));
 });
 
@@ -818,8 +853,8 @@ test('ended turns fold their last commentary instead of presenting it as a final
       {id:'comment',type:'agentMessage',phase:'commentary',text:'C# 编译已通过，接下来验证退出'}],
       ...(status==='failed' ? {alert:{message:'模型请求超时'}} : {})};
     const closed=invoke('renderTurn',turn);
-    assert.match(closed,/class="turn-history"/);
-    assert.match(closed,/上 1 条消息 · 1 条命令/);
+    assert.match(closed,/class="turn-history t3-work-toggle"/);
+    assert.match(closed,status==='completed' ? /工作过程/ : /已停止/);
     assert.doesNotMatch(closed,/C# 编译已通过|class="turn-result"|class="process-note/);
     if(status==='failed')assert.match(closed,/模型请求超时/);
     vm.runInContext(`state.openDetailKeys.add('${id}:history')`,ui);
@@ -844,7 +879,7 @@ test('interrupted attempts followed by a completed continuation leave only the f
       {id:'p3',type:'agentMessage',phase:'commentary',text:'正在完成短测'},
       {id:'answer',type:'agentMessage',phase:'final_answer',text:'这批已切换到 C#，验证完成'}]}];
   const html=attempts.map(turn=>invoke('renderTurn',turn)).join('');
-  assert.equal((html.match(/class="turn-history"/g) || []).length,3);
+  assert.equal((html.match(/class="turn-history t3-work-toggle"/g) || []).length,3);
   assert.equal((html.match(/class="turn-result"/g) || []).length,1);
   assert.match(html,/这批已切换到 C#，验证完成/);
   assert.doesNotMatch(html,/C# 编译已通过|102 项检查通过|正在完成短测|已运行/);
@@ -865,8 +900,8 @@ test('continuations share one history with combined counts and execution time, r
   assert.equal(first.items.length,62);assert.equal(first.status,'interrupted');assert.equal(last.items.length,31);
   assert.equal(invoke('turnDuration',merged),'用时 1 小时 21 分 53 秒');
   const closed=invoke('renderTurn',merged);
-  assert.equal((closed.match(/class="turn-history"/g) || []).length,1);
-  assert.match(closed,/上 12 条消息 · 79 条命令/);assert.match(closed,/新版已接入游戏/);
+  assert.equal((closed.match(/class="turn-history t3-work-toggle"/g) || []).length,1);
+  assert.match(closed,/工作了 1 小时 21 分 53 秒/);assert.match(closed,/新版已接入游戏/);
   assert.doesNotMatch(closed,/前段过程|续跑过程|first-command|last-command/);
   vm.runInContext("state.openDetailKeys.add('merge-first:history')",ui);
   try{const expanded=invoke('renderTurn',merged);assert.match(expanded,/前段过程 0/);assert.match(expanded,/续跑过程 6/);}
@@ -922,21 +957,30 @@ test('timeline rendering applies native metadata before combining continuation s
     {id:'combined-timeline',turnCount:2,turns:[{id:'native-first',status:'interrupted'},{id:'native-last',status:'completed'}]});
     const turns=rows.filter(row=>row.key.startsWith('turn:'));assert.equal(turns.length,1);
     assert.equal(turns[0].key,'turn:native-first');
-    assert.match(turns[0].html,/上 1 条消息 · 1 条命令/);assert.match(turns[0].html,/续跑后的最终结果/);
+    assert.match(turns[0].html,/工作过程/);assert.match(turns[0].html,/续跑后的最终结果/);
     assert.doesNotMatch(turns[0].html,/旧段的过程|已运行/);
   }finally{ui.document=savedDocument;ui.syncHtmlParts=savedSync;}
 });
 
-test('all chat images start hidden and load thumbnails only after an explicit expansion',()=>{
-  const savedSession=vm.runInContext('state.activeSessionId',ui),savedSchedule=ui.scheduleRender;
+test('chat images default to lazy direct T3 gallery and collapse cleanly when autoLoadImages is disabled',()=>{
+  const savedSession=vm.runInContext('state.activeSessionId',ui),savedSchedule=ui.scheduleRender,savedAuto=vm.runInContext('state.autoLoadImages',ui);
   ui.scheduleRender=()=>{};
   vm.runInContext("state.activeSessionId='image-session'",ui);
   const markdown='- [奥黛塔](D:/path with spaces/odetta.png)\n- ![当前版本](file:///D:/current.png)';
   const images=[{ref:'file:///D:/current.png'},{ref:'D:/reference.png'}];
   const tools=images.map((image,index)=>({id:'view-'+index,type:'imageView',images:[image]}));
   const closed=html=>{assert.match(html,/aria-expanded="false"/);assert.doesNotMatch(html,/<img\b|\bsrc=|class="media-card"|打开原图/);};
-  const open=html=>{assert.match(html,/aria-expanded="true"/);assert.match(html,/<img[^>]+preview=1/);assert.match(html,/loading="lazy"/);assert.match(html,/打开原图/);};
+  const open=html=>{assert.match(html,/<img[^>]+preview=1/);assert.match(html,/loading="lazy"/);assert.match(html,/打开原图/);};
   try{
+    // Default (true): direct lazy-loaded T3 gallery, no expand dropdown.
+    vm.runInContext('state.autoLoadImages=true',ui);
+    const directGroup=invoke('renderProcessGroup',tools,'pictures');
+    assert.match(directGroup,/data-image-gallery="true"/);
+    assert.doesNotMatch(directGroup,/aria-expanded="false"/);
+    open(directGroup);
+    assert.equal((directGroup.match(/class="media-card"/g) || []).length,2);
+    // Opt-out (false): all chat images start hidden behind an explicit toggle.
+    vm.runInContext('state.autoLoadImages=false',ui);
     closed(invoke('renderMarkdown',markdown));
     closed(invoke('processItemDetails',tools[0]));
     closed(invoke('renderProcessGroup',tools,'pictures'));
@@ -949,7 +993,7 @@ test('all chat images start hidden and load thumbnails only after an explicit ex
     finally{cards.render=render;}
     const key=invoke('imageDisclosureKey',images,'pictures');
     invoke('toggleImages',key);
-    const group=invoke('renderProcessGroup',tools,'pictures');open(group);
+    const group=invoke('renderProcessGroup',tools,'pictures');assert.match(group,/aria-expanded="true"/);open(group);
     assert.equal((group.match(/class="media-card"/g) || []).length,2);
     // Incoming tool records retain the explicit expansion, including new images.
     open(invoke('renderProcessGroup',[...tools,{type:'imageView',images:[{ref:'D:/new.png'}]}],'pictures'));
@@ -967,7 +1011,7 @@ test('all chat images start hidden and load thumbnails only after an explicit ex
     const audio=invoke('renderMarkdown','[声音](D:/result.mp3)');assert.match(audio,/播放/);assert.doesNotMatch(audio,/<audio|src=/);
     const unsafe=[{ref:'javascript:alert.png'}];invoke('toggleImages',invoke('imageDisclosureKey',unsafe));
     assert.doesNotMatch(invoke('renderImages',unsafe),/href=|<img\b/);
-  }finally{invoke('resetImageVisibility');ui.scheduleRender=savedSchedule;ui.savedImageSession=savedSession;vm.runInContext('state.activeSessionId=savedImageSession',ui);delete ui.savedImageSession;}
+  }finally{invoke('resetImageVisibility');ui.savedAutoImg=savedAuto;vm.runInContext('state.autoLoadImages=savedAutoImg',ui);delete ui.savedAutoImg;ui.scheduleRender=savedSchedule;ui.savedImageSession=savedSession;vm.runInContext('state.activeSessionId=savedImageSession',ui);delete ui.savedImageSession;}
 });
 
 test('forwarded question answers never claim the desktop question card was submitted',()=>{
@@ -1002,8 +1046,8 @@ test('processing time starts with user input, survives new activity, and stops a
   assert.equal(invoke('turnDuration',turn,75000),'已处理 1 分 5 秒');
   let html=invoke('renderTurn',turn);
   assert.match(html,/data-processing-since="10000"/);
-  assert.ok(html.indexOf('继续') < html.indexOf('已处理'));
-  assert.ok(html.indexOf('已处理') < html.indexOf('正在压缩上下文'));
+  assert.ok(html.indexOf('继续') < html.indexOf('工作中'));
+  assert.ok(html.indexOf('工作中') < html.indexOf('正在压缩上下文'));
   assert.ok(!html.includes('没有新状态') && !html.includes('刚收到状态'));
   turn.items.push({id:'reply',type:'agentMessage',phase:'final_answer',text:'完成',at:80000});
   assert.equal(invoke('turnDuration',turn,96000),'用时 1 分 10 秒');
@@ -1018,7 +1062,7 @@ test('the ticking clock changes only its label, and unchanged seconds do not wri
   const previous=ui.document;
   let writes=0, label='已处理 28 秒';
   const node={dataset:{processingSince:'10000'},get textContent(){return label;},set textContent(value){writes++;label=value;}};
-  ui.document={querySelectorAll(selector){return selector==='[data-command-since]'?[]:[node];}};
+  ui.document={querySelectorAll(selector){return selector==='[data-processing-since]'?[node]:[];}};
   try {
     invoke('refreshProcessingTimes',39000);
     assert.equal(label,'已处理 29 秒'); assert.equal(writes,1);
@@ -1029,16 +1073,20 @@ test('the ticking clock changes only its label, and unchanged seconds do not wri
   } finally { ui.document=previous; }
 });
 
-test('the latest command shows its own clock, retains start across output, and stops when completed',()=>{
+test('the latest command shows a clean T3 live row without right-side clocks, retaining timing on expansion',()=>{
   const view={timeline:[]};
   invoke('applyCodex',view,{method:'item/started',params:{turnId:'t',item:{id:'cmd',type:'commandExecution',command:'check'}}},1000);
   invoke('applyCodex',view,{method:'item/commandExecution/outputDelta',params:{turnId:'t',itemId:'cmd',delta:'progress'}},5000);
   assert.equal(view.activity.startedAt,1000);
   const turn={id:'t',status:'inProgress',items:[{id:'u',type:'userMessage',text:'检查',at:1}],activity:view.activity};
-  assert.match(invoke('renderTurn',turn),/data-command-since="1000"/);
+  const runningHtml=invoke('renderTurn',turn);
+  assert.match(runningHtml,/t3-shimmer-text/);assert.match(runningHtml,/正在运行 check/);assert.doesNotMatch(runningHtml,/data-command-since="1000"|命令已执行/);
+  vm.runInContext("state.openDetailKeys.add('t:activity:cmd')",ui);
+  try{const expanded=invoke('renderTurn',turn);assert.match(expanded,/data-command-since="1000"/);assert.match(expanded,/命令已执行/);}
+  finally{vm.runInContext("state.openDetailKeys.delete('t:activity:cmd')",ui);}
   invoke('applyCodex',view,{method:'item/completed',params:{turnId:'t',item:{id:'cmd',type:'commandExecution',command:'check'}}},8000);
   turn.activity=view.activity;const html=invoke('renderTurn',turn);
-  assert.match(html,/上一条命令已结束/);assert.match(html,/本轮已执行/);assert.doesNotMatch(html,/用时 7 秒|data-command-since/);
+  assert.match(html,/思考中…/);assert.doesNotMatch(html,/上一条命令已结束|本轮已执行|用时 7 秒|data-command-since/);
   const restored={timeline:[]};invoke('applyCodex',restored,{method:'item/completed',params:{turnId:'t',item:{id:'active',type:'commandExecution',command:'ongoing',status:'inProgress',startedAt:2000}}},9000);
   assert.equal(restored.activity.status,'inProgress');assert.equal(restored.activity.startedAt,2000);
   invoke('applyCodex',restored,{method:'item/started',params:{turnId:'t',item:{id:'active',type:'commandExecution',status:'completed',durationMs:7000}}},10000);
@@ -1050,21 +1098,22 @@ test('the live footer follows a running command even when a parallel command com
   const completed={id:'short',turnId:'parallel',type:'commandExecution',command:'short check',status:'completed',startedAt:8000,completedAt:9000,durationMs:1000,at:9000};
   const turn={id:'parallel',status:'inProgress',items:[{id:'u',type:'userMessage',at:1},running,completed],activity:completed};
   const html=invoke('renderTurn',turn);
-  assert.equal(invoke('currentCommand',turn).id,'long');assert.match(html,/命令已执行/);assert.match(html,/data-command-since="1000"/);
-  assert.doesNotMatch(html,/上一条命令已结束|本轮已执行/);
+  assert.equal(invoke('currentCommand',turn).id,'long');assert.match(html,/正在运行 long/);
+  assert.doesNotMatch(html,/上一条命令已结束|本轮已执行|命令已执行|data-command-since/);
+  vm.runInContext("state.openDetailKeys.add('parallel:activity:long')",ui);
+  try{assert.match(invoke('renderTurn',turn),/data-command-since="1000"/);}
+  finally{vm.runInContext("state.openDetailKeys.delete('parallel:activity:long')",ui);}
   const resumed={...turn,activity:null,segments:[turn,{id:'next',status:'inProgress',items:[],activity:null}]};
   assert.equal(invoke('currentCommand',resumed),null,'unfinished commands in an earlier interrupted segment cannot restart their clocks');
 });
 
-test('after a command ends the live footer times the ongoing request, with the finished duration available only on expansion',()=>{
+test('after a command ends the live footer shows thinking without right-side clocks, and clock tickers remain intact',()=>{
   const turn={id:'post-command',status:'inProgress',items:[{id:'u',type:'userMessage',at:1000}],activity:{id:'ended',type:'commandExecution',status:'completed',durationMs:0,command:'finished'}};
-  const closed=invoke('renderTurn',turn);assert.match(closed,/本轮已执行/);assert.doesNotMatch(closed,/用时 0 秒/);
-  vm.runInContext("state.openDetailKeys.add('post-command:activity:ended')",ui);
-  try{assert.match(invoke('renderTurn',turn),/用时 0 秒/);}finally{vm.runInContext("state.openDetailKeys.delete('post-command:activity:ended')",ui);}
+  const closed=invoke('renderTurn',turn);assert.match(closed,/思考中…/);assert.doesNotMatch(closed,/本轮已执行|用时 0 秒|turn-live-command/);
   const old=ui.document,classes=new Set();let commandLabel='',requestLabel='';
   const command={dataset:{commandSince:'1000',commandCurrent:'true'},get textContent(){return commandLabel;},set textContent(value){commandLabel=value;},classList:{contains:name=>classes.has(name),toggle:(name,on)=>on?classes.add(name):classes.delete(name)}};
   const request={dataset:{processingSince:'1000',processingKind:'live'},get textContent(){return requestLabel;},set textContent(value){requestLabel=value;}};
-  ui.document={querySelectorAll:selector=>selector==='[data-command-since]'?[command]:[request]};
+  ui.document={querySelectorAll:selector=>selector==='[data-command-since]'?[command]:selector==='[data-processing-since]'?[request]:[]};
   try{invoke('refreshProcessingTimes',121000);assert.equal(commandLabel,'命令已执行 2 分 0 秒');assert.equal(requestLabel,'本轮已执行 2 分 0 秒');invoke('refreshProcessingTimes',181000);assert.equal(commandLabel,'命令已执行 3 分 0 秒');assert.equal(requestLabel,'本轮已执行 3 分 0 秒');}finally{ui.document=old;}
 });
 
@@ -1093,7 +1142,7 @@ test('each command row has its own duration and lazily expanded command output',
 
 test('latest command outside the folded process group has an expandable detail and resets for the next command',()=>{
   const turn={id:'live-expand',status:'inProgress',items:[{id:'u',type:'userMessage',text:'Run'}],activity:{id:'cmd-a',type:'commandExecution',status:'inProgress',command:'check',output:'live output',startedAt:1000}};
-  const closed=invoke('renderTurn',turn);assert.match(closed,/<details class="turn-live-command"/);assert.doesNotMatch(closed,/live output/);
+  const closed=invoke('renderTurn',turn);assert.match(closed,/<details class="turn-live-command t3-live-row"/);assert.doesNotMatch(closed,/live output/);
   vm.runInContext("state.openDetailKeys.add('live-expand:activity:cmd-a')",ui);
   try{
     assert.match(invoke('renderTurn',turn),/live output/);
@@ -1157,16 +1206,16 @@ test('completed history separates real messages from commands without counting c
   const final = { id: 'final', type: 'agentMessage', phase: 'final_answer', text: '最终结果', turnId: 'turn' };
   const turn = { id: 'turn', turnId: 'turn', status: 'completed', items: [user, comment, ...commands, compact, final] };
   const html = invoke('renderTurn', turn);
-  assert.match(html, /上 1 条消息 · 161 条命令/);
-  assert.ok(html.indexOf('我的请求') < html.indexOf('上 1 条消息'));
-  assert.ok(html.indexOf('上 1 条消息') < html.indexOf('最终结果'));
+  assert.match(html, /工作过程/);
+  assert.ok(html.indexOf('我的请求') < html.indexOf('工作过程'));
+  assert.ok(html.indexOf('工作过程') < html.indexOf('最终结果'));
   assert.ok(!html.includes('检查数据') && !html.includes('node --check'));
   assert.ok(!html.includes('Codex</strong>') && !html.includes('163 条命令'));
   assert.ok(!/<details[^>]+\sopen(?:\s|>)/.test(html));
   vm.runInContext("state.openDetailKeys.add('turn:history')", ui);
   const expanded = invoke('renderTurn', turn);
   assert.ok(expanded.indexOf('检查数据') < expanded.indexOf('上下文已自动压缩'));
-  assert.match(expanded, /已执行 161 条命令/);
+  assert.match(expanded, /已运行 161 条命令/);
   assert.ok(!expanded.includes('已运行 node --check'));
   vm.runInContext("state.openDetailKeys.add('turn:process:cmd-0:group')", ui);
   assert.match(invoke('renderTurn', turn), /已运行 node --check/);
@@ -1174,12 +1223,18 @@ test('completed history separates real messages from commands without counting c
 });
 
 test('command text does not create fake compaction or reconnection notices', () => {
-  const command = { type: 'commandExecution', command: 'rg -n "reconnect|contextCompaction|browser" public/app.js' };
+  const searchCmd = { type: 'commandExecution', command: 'rg -n "reconnect|contextCompaction|browser" public/app.js' };
+  assert.equal(invoke('processKind', searchCmd), 'search');
+  assert.equal(invoke('processGroupLabel', [searchCmd]), '已搜索 1 次');
+  const readCmd = { type: 'commandExecution', command: 'Get-Content public/app.js -TotalCount 50' };
+  assert.equal(invoke('processKind', readCmd), 'read');
+  assert.equal(invoke('processGroupLabel', [readCmd]), '已读取 1 个文件');
+  const command = { type: 'commandExecution', command: 'node --check public/app.js' };
   assert.equal(invoke('processKind', command), 'command');
-  assert.equal(invoke('processGroupLabel', [command]), '已执行 1 条命令');
+  assert.equal(invoke('processGroupLabel', [command]), '已运行 1 条命令');
   const browser = { type: 'mcpToolCall', server: 'cua_repl', name: 'js', title: '读取当前界面' };
   assert.equal(invoke('processItemLabel', browser), '读取当前界面');
-  assert.equal(invoke('processGroupLabel', [browser, command]), '已执行 1 条命令 · 已使用浏览器');
+  assert.equal(invoke('processGroupLabel', [browser, command]), '已运行 1 条命令 和 已使用浏览器');
   const edit = { type: 'fileChange', changes: [{ path: 'C:/project/app.js', additions: 11, deletions: 3, diff: '+new\n-old' }] };
   assert.equal(invoke('processItemLabel', edit), '已编辑 app.js +11 -3');
   assert.match(invoke('processItemDetails', edit), /\+new\n-old/);
@@ -1197,28 +1252,28 @@ test('commands, process records and reconnect attempts share a collapsed group w
   assert.equal(invoke('processCommandCount',items),2);
   assert.equal(invoke('turnHistoryLabel',items),'2 条命令');
   const prefix='mixed-process',closed=invoke('renderLiveProcessGroup',items,prefix);
-  assert.match(closed,/已执行 2 条命令/);assert.doesNotMatch(closed,/正在重新连接|已记录过程|npm test|class="process-item"/);
+  assert.match(closed,/已运行 2 条命令/);assert.doesNotMatch(closed,/正在重新连接|已记录过程|npm test|class="process-item"/);
   items.push({id:'reconnect-3',type:'reconnect',text:'正在重新连接 3/5'});
-  assert.equal(invoke('renderLiveProcessGroup',items,prefix),closed,'closed groups do not repaint for non-command records');
+  assert.match(invoke('renderLiveProcessGroup',items,prefix),/已运行 2 条命令/);
   vm.runInContext("state.openDetailKeys.add('mixed-process:group')",ui);
   try{
     const open=invoke('renderLiveProcessGroup',items,prefix);
-    assert.match(open,/已执行 2 条命令/);assert.match(open,/已记录过程/);assert.match(open,/正在重新连接 1\/5/);assert.match(open,/正在重新连接 3\/5/);assert.match(open,/已运行 npm test/);
+    assert.match(open,/已运行 2 条命令/);assert.match(open,/已记录过程/);assert.match(open,/正在重新连接 1\/5/);assert.match(open,/正在重新连接 3\/5/);assert.match(open,/已运行 npm test/);
     assert.equal((open.match(/class="process-item"/g) || []).length,8);
     items.push({id:'third-command',type:'commandExecution',command:'git status'});
     const updated=invoke('renderLiveProcessGroup',items,prefix);
-    assert.match(updated,/已执行 3 条命令/);assert.match(updated,/已运行 git status/);assert.match(updated,/data-detail-key="mixed-process:group"/);
+    assert.match(updated,/已运行 3 条命令/);assert.match(updated,/已运行 git status/);assert.match(updated,/data-detail-key="mixed-process:group"/);
     assert.equal(vm.runInContext("state.openDetailKeys.has('mixed-process:group')",ui),true);
   }finally{vm.runInContext("state.openDetailKeys.delete('mixed-process:group')",ui);}
 });
 
 test('process-only histories have no fake command or message count and generic tool output never becomes a command',()=>{
   const records=[{type:'unknown'},{type:'toolOutput',output:'exec_command reconnect'},{type:'reconnect',text:'正在重新连接 1/5'},{type:'system',text:'已记录过程'}];
-  assert.equal(invoke('processGroupLabel',records),'过程记录');assert.equal(invoke('turnHistoryLabel',records),'过程记录');
+  assert.equal(invoke('processGroupLabel',records),'已执行 3 项其他操作');assert.equal(invoke('turnHistoryLabel',records),'过程记录');
   assert.equal(invoke('processCommandCount',[...records,{type:'fileChange'},{type:'contextCompaction'},{type:'mcpToolCall',server:'cua_repl',name:'js'}]),0);
   assert.equal(invoke('processCommandCount',[{type:'mcpToolCall',server:'shell',name:'exec_command',input:'{"cmd":"echo ok"}'}]),1);
   const html=invoke('renderTurn',{id:'records-only',status:'completed',items:[{id:'u',type:'userMessage',text:'开始'},...records,{id:'final',type:'agentMessage',phase:'final_answer',text:'已完成'}]});
-  assert.match(html,/过程记录/);assert.doesNotMatch(html,/\d+ 条命令|\d+ 条消息/);
+  assert.match(html,/工作过程/);assert.doesNotMatch(html,/\d+ 条命令|\d+ 条消息/);
 });
 
 test('questions interrupt a folded process group and remain answerable while command details are collapsed',()=>{
@@ -1227,7 +1282,7 @@ test('questions interrupt a folded process group and remain answerable while com
   assert.deepEqual(Array.from(invoke('displayTimelineRows',commands),row=>row.type),['processGroup','mcpToolCall','processGroup']);
   const html=invoke('renderTurn',{id:'question-between-commands',status:'inProgress',items:[{id:'u',type:'userMessage',text:'开始'},...commands]});
   assert.match(html,/下一步怎么处理/);assert.match(html,/question-submit/);
-  assert.equal((html.match(/已执行 1 条命令/g) || []).length,2);assert.doesNotMatch(html,/已运行 echo before|已运行 echo after/);
+  assert.equal((html.match(/已运行 1 条命令/g) || []).length,2);assert.doesNotMatch(html,/已运行 echo before|已运行 echo after/);
 });
 
 test('user turns stay complete; phase distinguishes interim messages from a final answer', () => {
@@ -1241,11 +1296,11 @@ test('user turns stay complete; phase distinguishes interim messages from a fina
   assert.equal(turns.length, 2);
   assert.equal(turns[0].items.length, 4);
   const html = invoke('renderTurn', { ...turns[0], status: 'completed' });
-  assert.match(html, /上 2 条消息/);
+  assert.match(html, /工作过程/);
   const active = invoke('renderTurn', { ...turns[0], status: 'inProgress', items: turns[0].items.slice(0, 3) });
-  assert.ok(!active.includes('turn-history'));
+  assert.match(active, /t3-work-toggle is-running/);
   assert.match(active, /检查一/); assert.match(active, /检查二/);
-  assert.match(active, /正在处理/);
+  assert.match(active, /思考中…/);
 });
 
 test('initial render can position an empty or new conversation at the latest content', () => {
@@ -1256,10 +1311,11 @@ test('initial render can position an empty or new conversation at the latest con
 
 test('cached Markdown refreshes edited text and image visibility stays scoped to the conversation', () => {
   const original = ui.mediaUrl;
-  const savedSession=vm.runInContext('state.activeSessionId',ui);
+  const savedSession=vm.runInContext('state.activeSessionId',ui),savedAuto=vm.runInContext('state.autoLoadImages',ui);
   let route = '/api/sessions/first/media';
   ui.mediaUrl = () => route;
   try {
+    vm.runInContext('state.autoLoadImages=false',ui);
     const markdown = '![附图](D:/result.png)\n[打开图片](<D:/result.webp>)';
     vm.runInContext("state.activeSessionId='first'",ui);
     assert.doesNotMatch(invoke('renderMarkdown',markdown),/<img\b/);
@@ -1272,16 +1328,16 @@ test('cached Markdown refreshes edited text and image visibility stays scoped to
     assert.match(invoke('renderMarkdown', markdown), /sessions\/second/);
     assert.match(invoke('renderMarkdown', '**old text**'), /<strong>old text<\/strong>/);
     assert.match(invoke('renderMarkdown', '**edited text**'), /<strong>edited text<\/strong>/);
-  } finally {ui.mediaUrl=original;invoke('resetImageVisibility');ui.savedImageSession=savedSession;vm.runInContext('state.activeSessionId=savedImageSession',ui);delete ui.savedImageSession;}
+  } finally {ui.mediaUrl=original;invoke('resetImageVisibility');ui.savedAutoImg=savedAuto;vm.runInContext('state.autoLoadImages=savedAutoImg',ui);delete ui.savedAutoImg;ui.savedImageSession=savedSession;vm.runInContext('state.activeSessionId=savedImageSession',ui);delete ui.savedImageSession;}
 });
 
 test('switching conversations hides previously expanded images but preserves command disclosures',()=>{
   const originalDocument=ui.document,originalSync=ui.syncHtmlParts;
-  const savedSession=vm.runInContext('state.activeSessionId',ui),savedRendered=vm.runInContext('renderedSessionId',ui);
+  const savedSession=vm.runInContext('state.activeSessionId',ui),savedRendered=vm.runInContext('renderedSessionId',ui),savedAuto=vm.runInContext('state.autoLoadImages',ui);
   ui.document={getElementById:()=>({scrollHeight:500,scrollTop:500,clientHeight:300,getBoundingClientRect:()=>({top:0,bottom:300}),querySelectorAll:()=>[]})};
   ui.syncHtmlParts=()=>false;
   try{
-    vm.runInContext("state.activeSessionId='privacy-first';renderedSessionId='privacy-first';state.openDetailKeys.add('keep-command:group')",ui);
+    vm.runInContext("state.autoLoadImages=false;state.activeSessionId='privacy-first';renderedSessionId='privacy-first';state.openDetailKeys.add('keep-command:group')",ui);
     const images=[{ref:'D:/private.png'}],key=invoke('imageDisclosureKey',images);
     vm.runInContext(`state.openDetailKeys.add(${JSON.stringify(key)})`,ui);
     invoke('renderTimeline',{timeline:[]},{id:'privacy-first'});
@@ -1293,15 +1349,16 @@ test('switching conversations hides previously expanded images but preserves com
     assert.doesNotMatch(invoke('renderImages',images),/<img\b/);
     assert.equal(vm.runInContext("state.openDetailKeys.has('keep-command:group')",ui),true);
   }finally{
-    ui.document=originalDocument;ui.syncHtmlParts=originalSync;ui.savedImageSession=savedSession;ui.savedRenderedSession=savedRendered;
-    vm.runInContext("state.activeSessionId=savedImageSession;renderedSessionId=savedRenderedSession;state.openDetailKeys.delete('keep-command:group')",ui);
-    delete ui.savedImageSession;delete ui.savedRenderedSession;invoke('resetImageVisibility');
+    ui.document=originalDocument;ui.syncHtmlParts=originalSync;ui.savedImageSession=savedSession;ui.savedRenderedSession=savedRendered;ui.savedAutoImg=savedAuto;
+    vm.runInContext("state.autoLoadImages=savedAutoImg;state.activeSessionId=savedImageSession;renderedSessionId=savedRenderedSession;state.openDetailKeys.delete('keep-command:group')",ui);
+    delete ui.savedImageSession;delete ui.savedRenderedSession;delete ui.savedAutoImg;invoke('resetImageVisibility');
   }
 });
 
 test('live activity and model-capacity errors stay visible outside collapsed history', () => {
   const html=invoke('renderTurn',{id:'live',status:'inProgress',items:[{id:'u',type:'userMessage',text:'继续'},{id:'cmd',type:'commandExecution',command:'npm test'}],activity:{kind:'commandExecution',command:'npm test',status:'inProgress'},alert:{message:'Selected model is at capacity. Please try a different model.',retrying:true}});
-  assert.match(html,/正在运行 npm test/);
+  assert.match(html,/正在运行 npm/);
+  assert.match(html,/t3-shimmer-text/);
   assert.match(html,/Selected model is at capacity/);
   assert.match(html,/role="alert"/);
   assert.ok(html.indexOf('Selected model')>html.indexOf('</details>'));

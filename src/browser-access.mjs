@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 
 const cookieName = 'codex_relay_browser';
 const sessionSeconds = 14 * 24 * 60 * 60;
+const renewAfterMs = 24 * 60 * 60 * 1000;
 const localAddress = value => { const address=String(value).replace(/^::ffff:/i,''); return address === '::1' || isIP(address) === 4 && address.startsWith('127.'); };
 const requestHost = req => { try { return new URL(`http://${req.headers?.host}`).hostname.replace(/^\[|\]$/g,''); } catch { return ''; } };
 export const isLocalBrowser = req => localAddress(req.socket.remoteAddress)
@@ -24,7 +25,7 @@ export function privateOrigin(value) {
 
 export function lanAddresses() {
   return [...new Set(Object.values(os.networkInterfaces()).flat().filter(item => item && !item.internal
-    && item.family === 'IPv4' && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(item.address)).map(item => item.address))];
+    && item.family === 'IPv4' && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(item.address)).map(item => item.address))];
 }
 
 export class BrowserAccess {
@@ -97,38 +98,87 @@ export class BrowserAccess {
     fs.renameSync(this.registryPath+'.tmp',this.registryPath);
   }
 
-  addDevice(req, payload, name, expiresAt) {
+  addDevice(req, payload, name, expiresAt, {privacyMode=false}={}) {
     const ua=String(req.headers['user-agent'] || '');
     const platform=/iPhone/i.test(ua) ? 'iPhone' : /iPad/i.test(ua) ? 'iPad' : /Harmony/i.test(ua) ? '鸿蒙手机' : /Android/i.test(ua) ? '安卓/鸿蒙手机' : /Windows/i.test(ua) ? 'Windows 电脑' : /Macintosh/i.test(ua) ? 'Mac' : '浏览器';
     const browser=/Edg/i.test(ua) ? 'Edge' : /Firefox/i.test(ua) ? 'Firefox' : /Chrome|CriOS/i.test(ua) ? 'Chrome' : /Safari/i.test(ua) ? 'Safari' : '';
     const device={id:crypto.randomUUID(),tokenHash:crypto.createHash('sha256').update(payload).digest('hex'),
       name:String(name || `${platform}${browser ? ' · '+browser : ''}`).trim().slice(0,80),platform,browser,
+      privacyMode:Boolean(privacyMode),
       createdAt:this.now(),lastSeen:this.now(),expiresAt,revokedAt:null};
     this.registry.devices.push(device);this.saveRegistry();return device;
   }
 
-  deviceFor(req,{touch=true}={}) {
+  tokenFrom(req) {
     const token = String(req.headers.cookie || '').split(';').map(item => item.trim()).find(item => item.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
-    if (!token || token.length > 256) return null;
+    return token && token.length <= 256 ? token : null;
+  }
+
+  cookieFor(req, token) {
+    return `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionSeconds}${this.secureRequest(req) ? '; Secure' : ''}`;
+  }
+
+  clearCookieFor(req) {
+    return `${cookieName}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${this.secureRequest(req) ? '; Secure' : ''}`;
+  }
+
+  verifiedDeviceRecord(req) {
+    const token = this.tokenFrom(req);
+    if (!token) return null;
     const parts = token.split('.');
-    if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || Number(parts[0]) <= this.now() || !/^(?:v2_)?[a-zA-Z0-9_-]{22}$/.test(parts[1])) return null;
+    if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !/^(?:v2_)?[a-zA-Z0-9_-]{22}$/.test(parts[1])) return null;
     const payload=parts.slice(0,2).join('.');
     const expected = crypto.createHmac('sha256', this.signingKey()).update(payload).digest('base64url');
     const actual = Buffer.from(parts[2]); const wanted = Buffer.from(expected);
     if(actual.length!==wanted.length || !crypto.timingSafeEqual(actual,wanted))return null;
     const hash=crypto.createHash('sha256').update(payload).digest('hex');
-    let device=this.registry.devices.find(device=>device.tokenHash===hash);
+    return { parts, payload, device: this.registry.devices.find(device=>device.tokenHash===hash) || null };
+  }
+
+  deviceFor(req,{touch=true}={}) {
+    const verified = this.verifiedDeviceRecord(req);
+    if (!verified) return null;
+    let { parts, payload, device } = verified;
     // Existing LAN cookies migrate on use; new cookies must already have a saved grant.
-    if(!device && this.registry.acceptLegacy && !parts[1].startsWith('v2_'))device=this.addDevice(req,payload,null,Number(parts[0]));
+    if(!device && this.registry.acceptLegacy && !parts[1].startsWith('v2_') && Number(parts[0]) > this.now())device=this.addDevice(req,payload,null,Number(parts[0]));
     if(!device || device.revokedAt!=null || device.expiresAt<=this.now())return null;
     if(touch && this.now()-device.lastSeen>=60_000){device.lastSeen=this.now();this.saveRegistry();}
     return device;
   }
 
+  isPrivacyDevice(req) {
+    return !isLocalBrowser(req) && Boolean(this.deviceFor(req,{touch:false})?.privacyMode);
+  }
+
+  wasPrivacyDevice(req) {
+    if (isLocalBrowser(req)) return false;
+    return Boolean(this.verifiedDeviceRecord(req)?.device?.privacyMode);
+  }
+
+  renewal(req, device) {
+    const now = this.now();
+    if (!device || device.revokedAt != null || device.expiresAt <= now) return null;
+    if (device.expiresAt - now > sessionSeconds * 1000 - renewAfterMs) return null;
+    const token = this.tokenFrom(req);
+    if (!token) return null;
+    device.expiresAt = now + sessionSeconds * 1000;
+    this.saveRegistry();
+    return this.cookieFor(req, token);
+  }
+
+  pruneDevices() {
+    const now = this.now();
+    const before = this.registry.devices.length;
+    this.registry.devices = this.registry.devices.filter(device => device.revokedAt == null && device.expiresAt > now);
+    const removed = before - this.registry.devices.length;
+    if (removed) this.saveRegistry();
+    return removed;
+  }
+
   authorized(req,options) { return isLocalBrowser(req) || Boolean(this.deviceFor(req,options)); }
 
   listDevices() {
-    return this.registry.devices.map(({tokenHash,...device})=>({...device,status:device.revokedAt!=null ? 'revoked' : device.expiresAt<=this.now() ? 'expired' : 'authorized'})).sort((a,b)=>b.createdAt-a.createdAt);
+    return this.registry.devices.map(({tokenHash,...device})=>({...device,privacyMode:Boolean(device.privacyMode),status:device.revokedAt!=null ? 'revoked' : device.expiresAt<=this.now() ? 'expired' : 'authorized'})).sort((a,b)=>b.createdAt-a.createdAt);
   }
 
   renameDevice(id,name) {
@@ -136,6 +186,13 @@ export class BrowserAccess {
     const device=this.registry.devices.find(device=>device.id===id);
     if(!device)return false;
     device.name=name.trim();this.saveRegistry();return true;
+  }
+
+  setDevicePrivacy(id,enabled) {
+    if(typeof enabled!=='boolean')throw new Error('隐私模式开关无效。');
+    const device=this.registry.devices.find(device=>device.id===id);
+    if(!device)return false;
+    device.privacyMode=enabled;this.saveRegistry();return true;
   }
 
   revokeDevice(id) {
@@ -149,20 +206,21 @@ export class BrowserAccess {
     this.registry.acceptLegacy=false;this.pairing=null;this.saveRegistry();
   }
 
-  pairingInfo(port, enabled, {rotate=false}={}) {
+  pairingInfo(port, enabled, {rotate=false,privacyMode}={}) {
     if(rotate)this.pairing=null;
     if (!this.pairing || this.pairing.expiresAt <= this.now()) this.pairing = {
-      code:crypto.randomInt(0,100_000_000).toString().padStart(8,'0'), expiresAt:this.now()+10*60*1000
+      code:crypto.randomInt(0,100_000_000).toString().padStart(8,'0'), expiresAt:this.now()+10*60*1000, privacyMode:Boolean(privacyMode)
     };
+    else if (typeof privacyMode === 'boolean') this.pairing.privacyMode = privacyMode;
     const externalOrigin = this.externalOrigin();
     const privateOrigin=this.privateOrigin();
     const accessMode=this.networkSettings().accessMode==='hybrid' ? 'hybrid' : 'private';
     return { enabled:enabled || Boolean(externalOrigin), externalUrl:externalOrigin ? externalOrigin+'/' : '',
       privateUrl:privateOrigin ? privateOrigin+'/' : '',publicUrl:accessMode==='hybrid' && externalOrigin ? externalOrigin+'/' : '',accessMode,
-      urls:enabled ? this.addresses().map(address=>`http://${address}:${port}/`) : [], ...this.pairing };
+      urls:enabled ? this.addresses().map(address=>`http://${address}:${port}/`) : [], ...this.pairing, privacyMode:Boolean(this.pairing.privacyMode) };
   }
 
-  pair(req, value, name) {
+  pair(req, value, name, {privacyMode=false}={}) {
     const now = this.now(); const peer = req.socket.remoteAddress;
     for (const [key, attempt] of this.attempts) if (attempt.resetAt <= now) this.attempts.delete(key);
     const attempt = this.attempts.get(peer) || { count:0, resetAt:now+60_000 };
@@ -171,10 +229,11 @@ export class BrowserAccess {
     attempt.count++; global.count++; this.attempts.set(peer,attempt); this.attempts.set('*',global);
     const code = String(value || '').replace(/\s/g,'');
     if (!this.pairing || this.pairing.expiresAt <= now || code !== this.pairing.code) return { status:401, error:'配对码不正确或已过期，请查看电脑上的配对码。' };
+    const isPrivate = Boolean(privacyMode || this.pairing.privacyMode);
     const payload = `${now+sessionSeconds*1000}.v2_${crypto.randomBytes(16).toString('base64url')}`;
-    this.addDevice(req,payload,name,now+sessionSeconds*1000);
+    const device = this.addDevice(req,payload,name,now+sessionSeconds*1000,{privacyMode:isPrivate});
     this.pairing = null; this.attempts.delete(peer);
     const signature = crypto.createHmac('sha256',this.signingKey()).update(payload).digest('base64url');
-    return { status:200, cookie:`${cookieName}=${payload}.${signature}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionSeconds}${this.secureRequest(req) ? '; Secure' : ''}` };
+    return { status:200, cookie:this.cookieFor(req, `${payload}.${signature}`), privacyMode:isPrivate, deviceId:device.id };
   }
 }

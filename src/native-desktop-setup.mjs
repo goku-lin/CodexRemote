@@ -18,7 +18,14 @@ const launchPath = connectorHome ? path.join(folder,'desktop-launch'+revision+'.
 const serviceLaunchPath = path.join(scriptsDir, '启动Relay后台.ps1');
 const mode = process.argv[2] || 'prepare';
 if (process.platform !== 'win32') throw new Error('此桌面启动入口当前仅用于 Windows。');
-if (!['prepare', 'launch'].includes(mode)) throw new Error('使用 prepare 或 launch。');
+if (!['prepare', 'launch', 'auto-enable', 'auto-disable'].includes(mode)) throw new Error('使用 prepare、launch、auto-enable 或 auto-disable。');
+
+if (mode === 'auto-disable') {
+  const command = "$ErrorActionPreference='Stop'; $current=[Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User'); if($current -and $current -match '[\\\\/]codex-native-proxy[^\\\\/]*\\.exe$'){ [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH',$null,'User'); Write-Output 'disabled' } else { Write-Output 'unchanged' }";
+  const { stdout } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { windowsHide: true, timeout: 15_000 });
+  console.log(stdout.trim() === 'disabled' ? '已移除用户环境变量 CODEX_CLI_PATH。' : '当前用户环境变量未指向 CodexRemote 代理，未做更改。');
+  process.exit(0);
+}
 
 await mkdir(folder, { recursive: true });
 await preparePackageLauncher(folder);
@@ -125,5 +132,12 @@ const launcher = [
 await writeFile(launchPath, '\ufeff' + launcher, 'utf8');
 console.log('原生连接入口已准备：' + launchPath);
 console.log('CLI 启动器已验证：' + checked.stdout.trim());
+if (mode === 'auto-enable') {
+  const command = "$ErrorActionPreference='Stop'; [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH','" + shimPath.replaceAll("'", "''") + "','User')";
+  await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { windowsHide: true, timeout: 15_000 });
+  console.log('已设置用户环境变量 CODEX_CLI_PATH=' + shimPath);
+  console.log('以后直接打开原版 Codex 图标即可自动接入原生连接；若 Codex 当前已运行，请正常关闭后重新打开一次。');
+  process.exit(0);
+}
 console.log('当前桌面尚未切换。请等待当前任务结束，关闭 Codex，再运行上述入口。');
 if (mode === 'launch') await exec('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', launchPath], { windowsHide: true });

@@ -6,6 +6,7 @@ test('user and assistant messages expose one-click copy controls',async()=>{
   const source=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
   assert.match(source,/data-copy-message/);
   assert.match(source,/navigator\.clipboard\?\.writeText/);
-  assert.match(source,/复制问题/);
-  assert.match(source,/复制回答/);
+  const buttons=source.match(/message-copy-action[^>]*data-copy-message/g) || [];
+  assert.ok(buttons.length>=2,'both user and assistant messages should render copy controls');
+  assert.ok((source.match(/复制消息/g) || []).length>=2,'both copy buttons should expose 复制消息 labels');
 });

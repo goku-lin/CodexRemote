@@ -14,5 +14,5 @@ export class LatestNavigation {
     this.render();cancelAnimationFrame(this.frame);this.frame=requestAnimationFrame(()=>{this.rendering=false;this.render();});
   }
   jump(){const state=this.sessions.get(this.id);if(!state)return;state.follow=true;state.newContent=false;this.messages.scrollTop=this.messages.scrollHeight;this.render();}
-  render(){const state=this.sessions.get(this.id);this.button.hidden=!state||this.bottom();this.button.textContent=state?.newContent?'有新内容 · 回到最新 ↓':'回到最新 ↓';this.button.setAttribute?.('data-new-content',String(Boolean(state?.newContent)));this.button.setAttribute?.('aria-label',this.button.textContent);this.button.title=this.button.textContent;}
+  render(){const state=this.sessions.get(this.id);this.button.hidden=!state||this.bottom();this.button.textContent=state?.newContent?'⌄ 有新内容 · 滚动到底部':'⌄ 滚动到底部';this.button.setAttribute?.('data-new-content',String(Boolean(state?.newContent)));this.button.setAttribute?.('aria-label',this.button.textContent);this.button.title=this.button.textContent;}
 }

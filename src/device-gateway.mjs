@@ -6,12 +6,20 @@ export function executionPath(value,method='GET') {
   const url=new URL(value,'http://localhost');
   if(url.origin!=='http://localhost' || /%(?:2f|5c|2e)/i.test(url.pathname))return false;
   const p=url.pathname;
+  if(method==='DELETE')return /^\/api\/sessions\/[^/]+$/.test(p);
+  if(method==='GET' && p==='/api/search')return true;
   return /^(?:GET|HEAD|POST|PATCH)$/.test(method) && (
     /^\/api\/(?:bootstrap|events|projects|sessions|uploads)$/.test(p) ||
     /^\/api\/deliveries\/[a-zA-Z0-9_-]{16,80}$/.test(p) ||
     /^\/api\/uploads\/[a-f0-9-]{36}(?:\/status)?$/.test(p) ||
     /^\/api\/devices\/[^/]+\/(?:catalog(?:\/refresh)?|performance|usage|history-usage|sync|uploads\/[a-f0-9-]{36}(?:\/status)?)$/.test(p) ||
-    /^\/api\/sessions\/[^/]+\/(?:history|read|media|turns|retry|interrupt|questions\/[^/]+\/answers|messages\/[^/]+\/edit|queued\/[^/]+\/(?:delete|withdraw|steer|send))$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/(?:history|read|unread|media|turns|retry|interrupt|pin|settle|snooze|rename|archive|compact|fork|sidechat|limit-recovery|prompt-suggestion|relations|git-diff|ownership|context|goal)$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/turns\/[^/]+\/events$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/items\/[^/]+$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/subagents\/[^/]+$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/questions\/[^/]+\/answers$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/messages\/[^/]+\/(?:edit|rewind)$/.test(p) ||
+    /^\/api\/sessions\/[^/]+\/queued\/[^/]+\/(?:delete|withdraw|steer|send)$/.test(p) ||
     /^\/api\/sessions\/[^/]+\/preview\/[A-Za-z0-9_-]+\/.+$/.test(p) ||
     /^\/api\/approvals\/[^/]+$/.test(p));
 }

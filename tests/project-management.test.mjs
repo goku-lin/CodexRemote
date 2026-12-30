@@ -9,9 +9,10 @@ test('project order and visibility remain drafts until Save, including previousl
   const draft=new ProjectManagement(projects,order,'local');
   assert.deepEqual(draft.rows().map(item=>item.id),['a','b','c']);
   draft.setEnabled('b',true);draft.setEnabled('a',false);draft.move('c',0);
-  assert.deepEqual(draft.hiddenProjects(),['a','other']);
+  assert.deepEqual(draft.settings(),{deviceId:'local',projectOrder:['c','a','b'],visibilityChanges:[{id:'a',hidden:true},{id:'b',hidden:false}]});
   assert.deepEqual(order.arrange(projects.slice(0,3)).map(item=>item.id),['a','b','c']);
-  const canceled=new ProjectManagement(projects,order,'local');assert.deepEqual(canceled.hiddenProjects(),['b','other']);
-  draft.commit(order);assert.deepEqual(order.arrange(projects.slice(0,3)).map(item=>item.id),['c','a','b']);
+  const reopened=new ProjectManagement(projects,order,'local',true);
+  assert.deepEqual(reopened.settings(),{deviceId:'local',visibilityChanges:[]});
+  order.restore('local',draft.settings().projectOrder);assert.deepEqual(order.arrange(projects.slice(0,3)).map(item=>item.id),['c','a','b']);
   assert.equal(projects[1].hidden,true,'the server catalog is not mutated by the editor');
 });

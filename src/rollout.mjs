@@ -1,12 +1,14 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { createZstdDecompress } from 'node:zlib';
 import { imageReferences, mediaReferences } from './media.mjs';
 import {mediaKind} from '../public/media-types.js';
 import { runtimeNotice } from '../public/runtime-status.js';
 import { contextUsage } from '../public/usage.js';
 import { normalizeQuestions, questionReplies, questionCallId, forwardedQuestionReplies } from '../public/questions.js';
 import {itemTiming} from '../public/command-timing.js';
+import { normalizePermissionFromPolicy } from './relay-options.mjs';
 
 export function clipText(value, limit = 24_000) {
   const text = String(value ?? '');
@@ -40,11 +42,11 @@ export function normalizeNativeItem(raw, payload, entry) {
     const replies=questionReplies(input);
     if (replies.length) return {...base,role:'questionAnswer',replies,answerState:'sent'};
     const forwarded=forwardedQuestionReplies(input);
-    if (forwarded.length) return {...base,role:'questionAnswer',replies:forwarded,answerState:'forwarded',text:clipText(input,80_000)};
-    if (input != null) return {...base,role:'user',text:clipText(input,80_000),images:imageReferences(input).map(ref=>({ref})),desktopInput:true};
+    if (forwarded.length) return {...base,role:'questionAnswer',replies:forwarded,answerState:'forwarded',text:String(input ?? '')};
+    if (input != null) return {...base,role:'user',text:String(input),images:imageReferences(input).map(ref=>({ref})),desktopInput:true};
   }
   if (type === 'userMessage' || type === 'agentMessage') {
-    const text = clipText(raw.text || messageText(raw.content), 80_000);
+    const text = String(raw.text || messageText(raw.content) || '');
     const replies=type === 'userMessage' ? questionReplies(text) : [];
     if (replies.length) return {...base,role:'questionAnswer',replies,answerState:'answered'};
     const images = imageReferences(raw.text || messageText(raw.content), raw.content);
@@ -53,7 +55,7 @@ export function normalizeNativeItem(raw, payload, entry) {
       ...(raw.questions?.length ? {questions:normalizeQuestions(raw.questions,raw.id,raw.delivery),delivery:raw.delivery || 'desktop'} : {}) };
   }
   const processStatus=payload.type==='item_started'?'inProgress':base.status;
-  Object.assign(base,itemTiming({status:processStatus,startedAt:raw.startedAt || (!payload.syntheticTiming?payload.started_at_ms:0),completedAt:raw.completedAt || (!payload.syntheticTiming?payload.completed_at_ms:0),durationMs:raw.durationMs ?? raw.duration_ms,timingSource:'recorded'},{},{at,phase:payload.syntheticTiming?'snapshot':payload.type==='item_started'?'started':'snapshot'}),{status:processStatus});
+  Object.assign(base,itemTiming({status:processStatus,startedAt:raw.startedAt || raw.startedAtMs || raw.started_at_ms || (!payload.syntheticTiming?payload.started_at_ms:0),completedAt:raw.completedAt || raw.completedAtMs || raw.completed_at_ms || (!payload.syntheticTiming?payload.completed_at_ms:0),durationMs:raw.durationMs ?? raw.duration_ms,timingSource:'recorded'},{},{at,phase:payload.syntheticTiming?'snapshot':payload.type==='item_started'?'started':'snapshot'}),{status:processStatus});
   if (type === 'commandExecution') {
     const argv = Array.isArray(raw.command) ? raw.command : [];
     const scriptFlag = argv.findIndex(value => ['-command', '-c', '-lc', '/c'].includes(String(value).toLowerCase()));
@@ -74,6 +76,17 @@ export function normalizeNativeItem(raw, payload, entry) {
   if (type === 'contextCompaction') return { ...base, role: 'process', kind: type };
   if (type === 'imageView') return { ...base, role:'process', kind:type, images:imageReferences('',[{type:'image',path:raw.path}]).map(ref=>({ref})) };
   return { ...base, role: 'process', kind: type, name: raw.name || raw.type, text: clipText(raw.text || raw.summary || ''), input: clipText(toolText(raw.arguments || ''), 8_000), output: clipText(toolText(raw.result || '')) };
+}
+
+function shouldSkipRawLinePrefix(prefix) {
+  return /"type"\s*:\s*"(?:compacted|session_meta)"/.test(prefix)
+    || (/"type"\s*:\s*"response_item"/.test(prefix) && /"type"\s*:\s*"reasoning"/.test(prefix))
+    || (/"type"\s*:\s*"event_msg"/.test(prefix) && /"type"\s*:\s*"Reasoning"/.test(prefix));
+}
+
+function shouldSkipRawLine(buffer, start, end) {
+  if (end - start <= 32 * 1024) return false;
+  return shouldSkipRawLinePrefix(buffer.subarray(start, Math.min(end, start + 384)).toString('utf8'));
 }
 
 // Read the semantic items Codex uses for its own UI. Response items are a
@@ -182,18 +195,21 @@ export class RolloutReader {
     if (entry.type === 'event_msg' && p.type === 'thread_settings_applied') {
       const settings=p.thread_settings || {};
       const changedModel = settings.model && settings.model !== this.settings.model;
+      const permission = normalizePermissionFromPolicy(settings.permission_profile || settings.sandbox_policy, settings.approval_policy, settings.active_permission_profile);
       this.settings={...this.settings, model:settings.model || this.settings.model,
         effort:settings.reasoning_effort ?? settings.model_reasoning_effort ?? (changedModel ? null : this.settings.effort),
+        ...(permission ? { permission } : {}),
         ...(Date.parse(entry.timestamp) ? {at:Date.parse(entry.timestamp)} : {}),
         ...(Object.hasOwn(settings,'service_tier') ? {serviceTier:settings.service_tier || 'default'} : {})};
       return;
     }
     if (entry.type === 'turn_context') {
       const changedModel = p.model && p.model !== this.settings.model;
+      const permission = normalizePermissionFromPolicy(p.sandbox_policy, p.approval_policy, p.active_permission_profile);
       this.settings = { ...this.settings, model:p.model || this.settings.model,
         effort:p.effort ?? p.reasoning_effort ?? p.model_reasoning_effort ?? (changedModel ? null : this.settings.effort),
         ...(Date.parse(entry.timestamp) ? {at:Date.parse(entry.timestamp)} : {}),
-        permission:({readOnly:'read-only',workspaceWrite:'workspace-write',dangerFullAccess:'danger-full-access','read-only':'read-only','workspace-write':'workspace-write','danger-full-access':'danger-full-access'})[p.sandbox_policy?.type] || this.settings.permission };
+        permission: permission || this.settings.permission };
       return;
     }
     if (entry.type === 'event_msg') {
@@ -248,7 +264,7 @@ export class RolloutReader {
     const at = Date.parse(entry.timestamp) || 0;
     if (p.type === 'message') {
       if (!['user', 'assistant'].includes(p.role)) return;
-      const text = clipText(messageText(p.content), 80_000);
+      const text = messageText(p.content);
       const replies=p.role === 'user' ? questionReplies(text) : [];
       if (replies.length) { this.put(this.ensureTurn(rawId),'fallback',{role:'questionAnswer',replies,answerState:'answered',at}); return; }
       const images = imageReferences(messageText(p.content), p.content);
@@ -278,35 +294,240 @@ export class RolloutReader {
     }
   }
 
-  async read(paths) {
-    const metadata = await Promise.all(paths.map(async filePath => ({ path: filePath.startsWith('\\\\?\\') ? filePath.slice(4) : filePath, info: await stat(filePath) })));
-    if (metadata.some(file => this.files.has(file.path) && this.files.get(file.path).offset > file.info.size)) {
-      this.files.clear(); this.turns.clear(); this.order = []; this.aliases.clear(); this.taskStarts.clear(); this.currentTurnId = null; this.lastUserTurnId = null;
+  resetState() {
+    this.turns.clear(); this.order = []; this.aliases.clear(); this.taskStarts.clear();
+    this.currentTurnId = null; this.lastUserTurnId = null;
+    this.settings = {}; this.tokenUsage = null;
+  }
+
+  async scanRange(filePath, startOffset, endOffset) {
+    if (endOffset <= startOffset) return Buffer.alloc(0);
+    let droppingFirstLine = startOffset > 0;
+    let skippingLine = false;
+    let pendingParts = [];
+    let pendingLen = 0;
+    const consumeLine = (buf, s, e) => {
+      if (shouldSkipRawLine(buf, s, e)) return;
+      try { this.consume(JSON.parse(buf.subarray(s, e).toString('utf8'))); } catch { /* skip a malformed complete record */ }
+    };
+    const flushPending = tail => {
+      if (skippingLine) { skippingLine = false; pendingParts = []; pendingLen = 0; return; }
+      if (pendingParts.length) {
+        if (tail.length) { pendingParts.push(tail); pendingLen += tail.length; }
+        const full = pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen);
+        pendingParts = []; pendingLen = 0;
+        consumeLine(full, 0, full.length);
+      } else {
+        consumeLine(tail, 0, tail.length);
+      }
+    };
+    for await (const chunk of createReadStream(filePath, { start: startOffset, end: endOffset - 1, highWaterMark: 256 * 1024 })) {
+      this.bytesRead += chunk.length;
+      let start = 0;
+      if (droppingFirstLine) {
+        const firstNl = chunk.indexOf(10);
+        if (firstNl < 0) continue;
+        start = firstNl + 1;
+        droppingFirstLine = false;
+      }
+      for (let end = chunk.indexOf(10, start); end >= 0; end = chunk.indexOf(10, start)) {
+        flushPending(chunk.subarray(start, end));
+        start = end + 1;
+      }
+      if (start < chunk.length) {
+        const rest = chunk.subarray(start);
+        if (skippingLine) continue;
+        if (pendingLen + rest.length > 32 * 1024) {
+          const headBytes = pendingLen >= 384
+            ? pendingParts[0].subarray(0, 384)
+            : Buffer.concat([...pendingParts, rest.subarray(0, Math.min(rest.length, 384 - pendingLen))]);
+          if (shouldSkipRawLinePrefix(headBytes.toString('utf8'))) {
+            skippingLine = true;
+            pendingParts = [];
+            pendingLen = 0;
+            continue;
+          }
+        }
+        pendingParts.push(Buffer.from(rest));
+        pendingLen += rest.length;
+      }
     }
+    if (skippingLine || !pendingParts.length) return Buffer.alloc(0);
+    return pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen);
+  }
+
+  async read(paths, options = {}) {
+    const tailOnly = Boolean(options?.tailOnly);
+    const tailBytes = Number(options?.tailBytes) > 0 ? Number(options.tailBytes) : 4 * 1024 * 1024;
+    const maxTailBytes = Number(options?.maxTailBytes) > 0 ? Number(options.maxTailBytes) : 64 * 1024 * 1024;
+    const isZst = filePath => /\.zst$/i.test(filePath);
+    const metadata = await Promise.all(paths.map(async filePath => ({ path: filePath.startsWith('\\\\?\\') ? filePath.slice(4) : filePath, info: await stat(filePath) })));
+    if (metadata.some(file => {
+      const prev = this.files.get(file.path);
+      if (!prev) return false;
+      return isZst(file.path) ? (prev.size !== file.info.size || prev.mtimeMs !== file.info.mtimeMs) : prev.offset > file.info.size;
+    })) {
+      this.files.clear(); this.resetState();
+    }
+    const lastFile = metadata.at(-1);
+    const lastIsLargePlain = Boolean(lastFile && !isZst(lastFile.path) && !this.files.has(lastFile.path) && lastFile.info.size > (tailOnly ? tailBytes : 8 * 1024 * 1024));
+    const useTailSeek = lastIsLargePlain && (tailOnly || (!this.rebuildingRollback && this.maxTurns < Infinity));
     for (const file of metadata) {
+      if (useTailSeek && file !== lastFile) {
+        if (!this.files.has(file.path)) this.files.set(file.path, { offset: file.info.size, size: file.info.size, mtimeMs: file.info.mtimeMs, pending: Buffer.alloc(0) });
+        continue;
+      }
+      if (isZst(file.path)) {
+        const prev = this.files.get(file.path);
+        if (prev && prev.size === file.info.size && prev.mtimeMs === file.info.mtimeMs) continue;
+        if (tailOnly && file.info.size > tailBytes) {
+          this.files.set(file.path, { offset: file.info.size, size: file.info.size, mtimeMs: file.info.mtimeMs, pending: Buffer.alloc(0) });
+          continue;
+        }
+        let pendingParts = [];
+        let pendingLen = 0;
+        let skippingLine = false;
+        const consumeLine = (buf, s, e) => {
+          if (shouldSkipRawLine(buf, s, e)) return;
+          try { this.consume(JSON.parse(buf.subarray(s, e).toString('utf8'))); } catch { /* skip a malformed complete record */ }
+        };
+        const stream = createReadStream(file.path, { highWaterMark: 256 * 1024 }).pipe(createZstdDecompress());
+        for await (const chunk of stream) {
+          this.bytesRead += chunk.length;
+          let start = 0;
+          for (let end = chunk.indexOf(10, start); end >= 0; end = chunk.indexOf(10, start)) {
+            if (skippingLine) { skippingLine = false; pendingParts = []; pendingLen = 0; }
+            else if (pendingParts.length) {
+              const tail = chunk.subarray(start, end);
+              if (tail.length) { pendingParts.push(tail); pendingLen += tail.length; }
+              const full = pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen);
+              pendingParts = []; pendingLen = 0;
+              consumeLine(full, 0, full.length);
+            } else {
+              consumeLine(chunk, start, end);
+            }
+            start = end + 1;
+          }
+          if (start < chunk.length) {
+            const rest = chunk.subarray(start);
+            if (!skippingLine) {
+              if (pendingLen + rest.length > 32 * 1024) {
+                const headBytes = pendingLen >= 384
+                  ? pendingParts[0].subarray(0, 384)
+                  : Buffer.concat([...pendingParts, rest.subarray(0, Math.min(rest.length, 384 - pendingLen))]);
+                if (shouldSkipRawLinePrefix(headBytes.toString('utf8'))) {
+                  skippingLine = true;
+                  pendingParts = [];
+                  pendingLen = 0;
+                } else {
+                  pendingParts.push(Buffer.from(rest));
+                  pendingLen += rest.length;
+                }
+              } else {
+                pendingParts.push(Buffer.from(rest));
+                pendingLen += rest.length;
+              }
+            }
+          }
+        }
+        if (!skippingLine && pendingParts.length) {
+          const full = pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen);
+          const line = full.toString('utf8').trim();
+          if (line && !shouldSkipRawLine(full, 0, full.length)) { try { this.consume(JSON.parse(line)); } catch { /* skip malformed trailing record */ } }
+        }
+        this.files.set(file.path, { offset: file.info.size, size: file.info.size, mtimeMs: file.info.mtimeMs, pending: Buffer.alloc(0) });
+        continue;
+      }
+      if (useTailSeek && file === lastFile) {
+        if (tailOnly) {
+          const firstStart = Math.max(0, file.info.size - tailBytes);
+          let pending = await this.scanRange(file.path, firstStart, file.info.size);
+          if (!this.settings.model && !this.tokenUsage && firstStart > 0) {
+            const wider = Math.min(16 * 1024 * 1024, maxTailBytes);
+            const secondStart = Math.max(0, file.info.size - wider);
+            if (secondStart < firstStart) {
+              this.resetState();
+              pending = await this.scanRange(file.path, secondStart, file.info.size);
+            }
+          }
+          this.rollbackSeen = false;
+          this.files.set(file.path, { offset: file.info.size, pending });
+        } else {
+          const windows = [8 * 1024 * 1024, 32 * 1024 * 1024, maxTailBytes];
+          let pending = Buffer.alloc(0);
+          let triedStart = file.info.size;
+          for (const win of windows) {
+            const startOffset = Math.max(0, file.info.size - win);
+            if (startOffset >= triedStart) break;
+            if (triedStart < file.info.size) this.resetState();
+            triedStart = startOffset;
+            pending = await this.scanRange(file.path, startOffset, file.info.size);
+            if (this.order.length >= this.maxTurns || startOffset === 0 || win >= maxTailBytes) break;
+          }
+          this.files.set(file.path, { offset: file.info.size, pending });
+        }
+        continue;
+      }
       let cursor = this.files.get(file.path);
       if (!cursor) { cursor = { offset: 0, pending: Buffer.alloc(0) }; this.files.set(file.path, cursor); }
       if (file.info.size <= cursor.offset) continue;
+      let pendingParts = cursor.pending.length ? [cursor.pending] : [];
+      let pendingLen = cursor.pending.length;
+      let skippingLine = cursor.skippingLine || false;
+      const consumeLine = (buf, s, e) => {
+        if (shouldSkipRawLine(buf, s, e)) return;
+        try { this.consume(JSON.parse(buf.subarray(s, e).toString('utf8'))); } catch { /* skip a malformed complete record */ }
+      };
       for await (const chunk of createReadStream(file.path, { start: cursor.offset, end: file.info.size - 1, highWaterMark: 256 * 1024 })) {
         this.bytesRead += chunk.length;
-        const buffer = cursor.pending.length ? Buffer.concat([cursor.pending, chunk]) : chunk;
         let start = 0;
-        for (let end = buffer.indexOf(10); end >= 0; end = buffer.indexOf(10, start)) {
-          try { this.consume(JSON.parse(buffer.subarray(start, end).toString('utf8'))); } catch { /* skip a malformed complete record */ }
+        for (let end = chunk.indexOf(10, start); end >= 0; end = chunk.indexOf(10, start)) {
+          if (skippingLine) { skippingLine = false; pendingParts = []; pendingLen = 0; }
+          else if (pendingParts.length) {
+            const tail = chunk.subarray(start, end);
+            if (tail.length) { pendingParts.push(tail); pendingLen += tail.length; }
+            const full = pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen);
+            pendingParts = []; pendingLen = 0;
+            consumeLine(full, 0, full.length);
+          } else {
+            consumeLine(chunk, start, end);
+          }
           start = end + 1;
         }
-        cursor.pending = Buffer.from(buffer.subarray(start));
+        if (start < chunk.length) {
+          const rest = chunk.subarray(start);
+          if (!skippingLine) {
+            if (pendingLen + rest.length > 32 * 1024) {
+              const headBytes = pendingLen >= 384
+                ? pendingParts[0].subarray(0, 384)
+                : Buffer.concat([...pendingParts, rest.subarray(0, Math.min(rest.length, 384 - pendingLen))]);
+              if (shouldSkipRawLinePrefix(headBytes.toString('utf8'))) {
+                skippingLine = true;
+                pendingParts = [];
+                pendingLen = 0;
+              } else {
+                pendingParts.push(Buffer.from(rest));
+                pendingLen += rest.length;
+              }
+            } else {
+              pendingParts.push(Buffer.from(rest));
+              pendingLen += rest.length;
+            }
+          }
+        }
         cursor.offset += chunk.length;
       }
+      cursor.skippingLine = skippingLine;
+      cursor.pending = skippingLine || !pendingParts.length ? Buffer.alloc(0) : (pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen));
     }
-    if(this.rollbackSeen && !this.rebuildingRollback) {
+    if(this.rollbackSeen && !this.rebuildingRollback && !tailOnly) {
       // A rollback can expose turns whose large buffers were already released.
       // Rescan once, retaining only the final visible tail throughout the scan.
       this.retainedTurnIds=new Set(this.order.slice(-this.maxTurns));
-      this.files.clear();this.turns.clear();this.order=[];this.aliases.clear();this.taskStarts.clear();this.currentTurnId=null;this.lastUserTurnId=null;
-      this.settings={};this.tokenUsage=null;this.rebuildingRollback=true;this.rollbackSeen=false;
-      try {return await this.read(paths);} finally {this.rebuildingRollback=false;this.rollbackSeen=false;this.retainedTurnIds=null;}
+      this.files.clear();this.resetState();this.rebuildingRollback=true;this.rollbackSeen=false;
+      try {return await this.read(paths, options);} finally {this.rebuildingRollback=false;this.rollbackSeen=false;this.retainedTurnIds=null;}
     }
+    if (tailOnly) this.rollbackSeen = false;
     const retained = this.order.slice(-this.maxTurns);
     const summaries = this.order.map(id => {
       const turn = this.turns.get(id);
@@ -325,19 +546,37 @@ export class RolloutReader {
 }
 
 // Preserve every row and identity even when outputs need to be shortened to
-// fit the relay envelope. The row count must not depend on output verbosity.
-export function compactHistoryItems(items, maxBytes = 1_600_000) {
-  let inputLimit = 16_000, outputLimit = 24_000, textLimit = 80_000;
-  const compact = () => items.map(item => ({ ...item,
-    ...(item.text != null ? { text: clipText(item.text, textLimit) } : {}),
-    ...(item.input != null ? { input: clipText(item.input, inputLimit) } : {}),
-    ...(item.output != null ? { output: clipText(item.output, outputLimit) } : {}),
-    ...(item.changes ? { changes: item.changes.map(change => ({ ...change, diff: clipText(change.diff, outputLimit) })) } : {})
-  }));
-  let result = compact();
-  while (Buffer.byteLength(JSON.stringify(result)) > maxBytes && textLimit > 512) {
-    inputLimit = Math.max(256, Math.floor(inputLimit / 2)); outputLimit = Math.max(256, Math.floor(outputLimit / 2));
-    textLimit = Math.max(512, Math.floor(textLimit / 2)); result = compact();
+// fit the relay envelope. NEVER truncate user or assistant message text.
+function clipProcessValue(value, limit) {
+  if (value == null) return value;
+  if (limit <= 0) return '';
+  const text = String(value);
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+export function compactHistoryItems(items, maxBytes = 12_000_000) {
+  if (Buffer.byteLength(JSON.stringify(items)) <= maxBytes) return items;
+  const tiers = [
+    { cmd: 4000, inp: 8000, out: 12000, diff: 12000, txt: 12000 },
+    { cmd: 1200, inp: 2000, out: 4000, diff: 4000, txt: 4000 },
+    { cmd: 400, inp: 512, out: 1024, diff: 1024, txt: 1024 },
+    { cmd: 180, inp: 200, out: 256, diff: 256, txt: 256 },
+    { cmd: 120, inp: 0, out: 0, diff: 0, txt: 120 }
+  ];
+  let result = items;
+  for (const tier of tiers) {
+    result = items.map(item => {
+      if (item.role === 'user' || item.role === 'assistant') return item;
+      return {
+        ...item,
+        ...(item.command != null ? { command: clipProcessValue(item.command, tier.cmd) } : {}),
+        ...(item.input != null ? { input: clipProcessValue(item.input, tier.inp) } : {}),
+        ...(item.output != null ? { output: clipProcessValue(item.output, tier.out) } : {}),
+        ...(item.text != null ? { text: clipProcessValue(item.text, tier.txt) } : {}),
+        ...(item.changes ? { changes: item.changes.map(change => ({ ...change, diff: clipProcessValue(change.diff, tier.diff) })) } : {})
+      };
+    });
+    if (Buffer.byteLength(JSON.stringify(result)) <= maxBytes) return result;
   }
   return result;
 }

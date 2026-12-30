@@ -18,15 +18,16 @@ import { DesktopStatusReader } from './desktop-status.mjs';
 import {AccountUsageMonitor,readFreshAccountUsage,usageIdentity} from './account-usage.mjs';
 import { EventBuffer } from './event-buffer.mjs';
 import {hydrateImageInput} from './input-media.mjs';
-import {prepareMessageEdit} from './message-edit.mjs';
+import {prepareMessageEdit,prepareMessageRewind} from './message-edit.mjs';
 import {readThreadList} from './thread-sync.mjs';
 import {HistoryPoll, historyIsActive} from './history-poll.mjs';
 import {readPaginatedThread,restoreCommandTiming} from './thread-history.mjs';
 import {DesktopRuntimeReader} from './desktop-runtime.mjs';
 import {ThreadOwnership} from './thread-ownership.mjs';
 import {mergeModelCatalog,readDesktopModelCache} from './model-catalog.mjs';
-import {readDesktopProjects} from './desktop-projects.mjs';
+import {readDesktopProjects, attachDesktopThreadPermissions, readDesktopThreadPermission} from './desktop-projects.mjs';
 import {installedDesktopCli} from './native-desktop-runtime.mjs';
+import {PROMPT_SUGGESTION_PROMPT} from './prompt-suggestion.mjs';
 
 const server = process.env.CODEX_RELAY_SERVER || 'http://127.0.0.1:4317';
 const deviceId = process.env.CODEX_RELAY_DEVICE_ID || 'local';
@@ -47,7 +48,7 @@ let rpcId = 1;
 let codex;
 let runnerGeneration=randomUUID(),readerResetting=false;
 const retiringReaders=new WeakSet();
-const runnerMutations=new Set(['thread/start','thread/resume','thread/revert','turn/start','turn/steer','turn/interrupt','thread/goal/set','thread/goal/clear']);
+const runnerMutations=new Set(['thread/start','thread/resume','thread/fork','thread/revert','thread/archive','thread/unarchive','thread/delete','thread/compact/start','turn/start','turn/steer','turn/interrupt','thread/goal/set','thread/goal/clear']);
 let lastThreadListSignature = '';
 let threadListRead = null;
 let threadListRefreshTimer = null;
@@ -67,6 +68,10 @@ let nativeSequence = 0, nativeFlushTask = null;
 desktopBridge.native.on('notification', message => {
   const threadId = message.params?.threadId;
   if (!threadId) return;
+  if (message.method === 'relay/promptSuggestion') {
+    nativeEvents.push({ sequence: ++nativeSequence, message, at: Date.now() });
+    return;
+  }
   if (!nativeSubscriptions.has(threadId)) {
     if (message.method === 'turn/started' || message.method === 'thread/status/changed' && message.params.status?.type === 'active') scheduleThreadListRefresh();
     return;
@@ -80,7 +85,7 @@ desktopBridge.native.on('notification', message => {
   }
   const runtime=desktopRuntime.observe(message);
   nativeEvents.push({ sequence: ++nativeSequence, message, at: Date.now(),...(runtime ? {desktopRuntime:runtime} : {}) });
-  if (['turn/started','turn/completed','thread/status/changed','thread/reverted'].includes(message.method)) scheduleHistoryRead(threadId);
+  if (['turn/started','turn/completed','thread/status/changed','thread/reverted'].includes(message.method)) scheduleHistoryRead(threadId, { immediate: true });
 });
 async function flushNativeEvents() {
   if (nativeFlushTask) return nativeFlushTask;
@@ -139,8 +144,8 @@ const hiddenCommand = command => !nativeSubscriptions.has(command.threadId) && h
 
 function headers() { return { 'content-type': 'application/json', 'x-codex-relay-token': token }; }
 
-async function post(path, payload) {
-  try { const response = await fetch(`${server}${path}`, { method: 'POST', headers: headers(), body: JSON.stringify(payload), signal: AbortSignal.timeout(10_000) }); return response.ok; } catch { return false; }
+async function post(path, payload, timeoutMs = 15_000) {
+  try { const response = await fetch(`${server}${path}`, { method: 'POST', headers: headers(), body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs) }); return response.ok; } catch { return false; }
 }
 
 function sendRpc(sessionId, method, params, completion) {
@@ -150,10 +155,10 @@ function sendRpc(sessionId, method, params, completion) {
   codex.stdin.write(`${JSON.stringify({ method, id, params })}\n`);
   return id;
 }
-function callRpc(sessionId, method, params) {
+function callRpc(sessionId, method, params, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     let id;
-    const timer = setTimeout(() => { pending.delete(id); const error=new Error(method + ' 请求超时');error.ambiguous=['thread/start','turn/start','turn/steer','turn/interrupt'].includes(method);reject(error); }, 20000);
+    const timer = setTimeout(() => { pending.delete(id); const error=new Error(method + ' 请求超时');error.ambiguous=['thread/start','turn/start','turn/steer','turn/interrupt'].includes(method);reject(error); }, timeoutMs);
     try { id = sendRpc(sessionId, method, params, message => { clearTimeout(timer); message.error ? reject(new Error(message.error.message)) : resolve(message.result); }); }
     catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }
   });
@@ -186,7 +191,7 @@ const accountUsage=new AccountUsageMonitor({
       ...(process.env.CODEX_ARGS_JSON ? {args:JSON.parse(process.env.CODEX_ARGS_JSON)} : {}),cwd,env:codexEnvironment()});
   }
 });
-const mediaReader=new MediaReader();
+const mediaReader=new MediaReader({maxConcurrentPreviews:4,cacheDir:path.join(process.env.CODEX_RELAY_DATA_DIR || path.join(cwd,'.relay-data'),'media-cache')});
 const htmlPreviewReader=new HtmlPreviewReader();
 function registerHistoryMedia(threadId, items) {
   let refs = mediaReferences.get(threadId);
@@ -267,7 +272,7 @@ async function buildRolloutIndex() {
     for (const entry of entries) {
       const fullPath = path.join(directory, entry.name);
       if (entry.isDirectory()) { await visit(fullPath); continue; }
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+      if (!entry.isFile() || !/\.jsonl(?:\.zst)?$/i.test(entry.name)) continue;
       const matches = [...entry.name.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi)];
       if (!matches.length) continue;
       let modifiedAt = 0;
@@ -305,7 +310,9 @@ async function enrichThreadList(threads) {
 }
 
 async function publishThreadList(message, observedAt = Date.now()) {
-  const threads = await readDesktopProjects(await enrichThreadList(message.result?.data || []),path.dirname(rolloutRoot));
+  const homeDir = path.dirname(rolloutRoot);
+  const withProjects = await readDesktopProjects(await enrichThreadList(message.result?.data || []), homeDir);
+  const threads = attachDesktopThreadPermissions(withProjects, homeDir);
   for (const thread of threads) if (thread.historyMode) threadHistoryModes.set(thread.id,thread.historyMode);
   const signature = JSON.stringify(threads.map(thread => ({
     id: thread?.id || null,
@@ -317,6 +324,7 @@ async function publishThreadList(message, observedAt = Date.now()) {
     cwd: thread?.cwd || null,
     relayProject: thread?.relayProject || null,
     model: thread?.model || null,
+    nativePermission: thread?.nativePermission || null,
     historyMode:thread?.historyMode || null,
     path: thread?.path || null
   })));
@@ -339,6 +347,41 @@ function publishHistoryError(command, error) {
   });
 }
 
+let fgHistoryActive = 0;
+let bgHistoryActive = 0;
+const fgHistoryWaiters = [];
+const bgHistoryWaiters = [];
+const MAX_FG_HISTORY = 2;
+const MAX_BG_HISTORY = 1;
+
+function drainHistoryWaiters() {
+  while (fgHistoryWaiters.length > 0 && fgHistoryActive < MAX_FG_HISTORY) {
+    const next = fgHistoryWaiters.shift();
+    fgHistoryActive++;
+    next();
+  }
+  while (bgHistoryWaiters.length > 0 && fgHistoryWaiters.length === 0 && bgHistoryActive < MAX_BG_HISTORY) {
+    const next = bgHistoryWaiters.shift();
+    bgHistoryActive++;
+    next();
+  }
+}
+
+function acquireHistorySlot(isForeground) {
+  if (isForeground) {
+    if (fgHistoryActive < MAX_FG_HISTORY) { fgHistoryActive++; return Promise.resolve(); }
+    return new Promise(resolve => { fgHistoryWaiters.push(resolve); });
+  }
+  if (bgHistoryActive < MAX_BG_HISTORY && fgHistoryWaiters.length === 0) { bgHistoryActive++; return Promise.resolve(); }
+  return new Promise(resolve => { bgHistoryWaiters.push(resolve); });
+}
+
+function releaseHistorySlot(isForeground) {
+  if (isForeground) fgHistoryActive = Math.max(0, fgHistoryActive - 1);
+  else bgHistoryActive = Math.max(0, bgHistoryActive - 1);
+  drainHistoryWaiters();
+}
+
 async function publishRolloutHistory(command) {
   if (hiddenCommand(command)) return;
   const existing = historyReads.get(command.threadId);
@@ -350,19 +393,26 @@ async function publishRolloutHistory(command) {
     return existing;
   }
   historyPoll.checked(command.threadId);
+  const isForeground = Boolean(command.force);
   const read = (async () => {
+    await acquireHistorySlot(isForeground);
     try {
+      if (hiddenCommand(command)) return;
       const observedAt=Date.now();
       const paths = (Array.isArray(command.path) ? command.path : [command.path]).filter(Boolean);
       const maxTurns = command.maxTurns === 'all' ? Infinity : Math.max(1, Number(command.maxTurns) || 5);
-      let reader = historyReaders.get(command.threadId);
-      if (!reader || maxTurns > reader.maxTurns) { reader = new RolloutReader(maxTurns); historyReaders.set(command.threadId, reader); }
-      historyCommands.set(command.threadId, { ...command, path: paths, maxTurns: maxTurns === Infinity ? 'all' : maxTurns });
       const paginated=threadHistoryModes.get(command.threadId)==='paginated';
+      let reader = historyReaders.get(command.threadId);
+      if (!reader || (!paginated && maxTurns > reader.maxTurns)) { reader = new RolloutReader(maxTurns); historyReaders.set(command.threadId, reader); }
+      historyCommands.set(command.threadId, { ...command, path: paths, maxTurns: maxTurns === Infinity ? 'all' : maxTurns });
       let rollout={items:[],turns:[],settings:reader.settings,tokenUsage:reader.tokenUsage};
-      try {if(paths.length)rollout=await reader.read(paths);} catch(error) {if(!paginated || error.code!=='ENOENT')throw error;}
+      try {if(paths.length)rollout=await reader.read(paths, paginated ? { tailOnly: true, tailBytes: 4 * 1024 * 1024 } : undefined);} catch(error) {if(!paginated || error.code!=='ENOENT')throw error;}
       const result = paginated
         ? {...rollout,...restoreCommandTiming(await readPaginatedThread((method,params)=>callRpc(null,method,params),command.threadId,command.maxTurns),rollout)} : rollout;
+      if (!result.settings?.permission) {
+        const sqlPerm = readDesktopThreadPermission(command.threadId, path.dirname(rolloutRoot));
+        if (sqlPerm) result.settings = { ...(result.settings || {}), permission: sqlPerm };
+      }
       const aliases=result.authoritative ? new Map(result.visibleTurnIds.map(id=>[id,id])) : reader.aliases;
       const turns=await desktopStatus.read(command.threadId,result.turns,aliases);
       if(nativeSubscriptions.has(command.threadId))await desktopRuntime.refresh([command.threadId]);
@@ -371,10 +421,12 @@ async function publishRolloutHistory(command) {
       const data = { type: 'thread_history', sessionId: command.sessionId, threadId: command.threadId, historyRevision:command.historyRevision || 0, ...result, observedAt, ...(runtime ? {desktopRuntime:runtime} : {}), turns, items: compactHistoryItems(registerHistoryMedia(command.threadId, result.items)) };
       const signature = createHash('sha256').update(JSON.stringify({...data,observedAt:undefined,desktopRuntime:runtime ? {...runtime,observedAt:undefined,revision:undefined} : undefined})).digest('hex');
       if (signature === historySignatures.get(command.threadId) && !command.force) return;
-      if (await post(`/api/runner/${encodeURIComponent(deviceId)}/events`, data)) historySignatures.set(command.threadId, signature);
+      if (await post(`/api/runner/${encodeURIComponent(deviceId)}/events`, data, 35_000)) historySignatures.set(command.threadId, signature);
     } catch (error) {
       historySignatures.delete(command.threadId);
       await publishHistoryError(command, error);
+    } finally {
+      releaseHistorySlot(isForeground);
     }
   })();
   historyReads.set(command.threadId, read);
@@ -386,21 +438,35 @@ async function publishRolloutHistory(command) {
   }
 }
 
-function scheduleHistoryRead(threadId) {
+function scheduleHistoryRead(threadId, { immediate = false } = {}) {
   if (historyTimers.has(threadId)) return;
+  const nativeLive = desktopBridge.native.connected && nativeSubscriptions.has(threadId);
+  const paginated = threadHistoryModes.get(threadId) === 'paginated';
+  const delayMs = (immediate || !nativeLive) ? 300 : (paginated ? 4000 : 2500);
   historyTimers.set(threadId, setTimeout(() => {
     historyTimers.delete(threadId);
     const command = historyCommands.get(threadId);
     if (command) publishRolloutHistory({ ...command, force: false });
-  }, 300));
+  }, delayMs));
 }
 
 function watchRollouts() {
   try {
+    let lastStateDbRefreshAt = 0;
     // WAL writes carry Desktop lifecycle events even while the rollout is idle.
     const watcher=watch(path.dirname(rolloutRoot),(event,filename)=>{
-      if (!/^logs_\d+\.sqlite(?:-wal)?$/.test(String(filename || ''))) return;
+      const name = String(filename || '');
+      if (/^state_\d+\.sqlite(?:-wal)?$/.test(name)) {
+        const now = Date.now();
+        if (now - lastStateDbRefreshAt >= 1500) {
+          lastStateDbRefreshAt = now;
+          scheduleThreadListRefresh();
+        }
+        return;
+      }
+      if (!/^logs_\d+\.sqlite(?:-wal)?$/.test(name)) return;
       for (const threadId of historyCommands.keys()) {
+        if (desktopBridge.native.connected && nativeSubscriptions.has(threadId) && Date.now() - (historyPoll.checkedAt.get(threadId) || 0) < 2000) continue;
         const reader=historyReaders.get(threadId);
         if (reader?.turns.get(reader.order.at(-1))?.status === 'inProgress') scheduleHistoryRead(threadId);
       }
@@ -409,7 +475,7 @@ function watchRollouts() {
   } catch { /* periodic read below also recovers missed WAL events */ }
   try {
     const watcher = watch(rolloutRoot, { recursive: true }, (event, filename) => {
-      if (!filename || !String(filename).endsWith('.jsonl')) return;
+      if (!filename || !/\.jsonl(?:\.zst)?$/i.test(String(filename))) return;
       const changedPath = path.resolve(rolloutRoot, String(filename)).toLowerCase();
       for (const [threadId, command] of historyCommands) {
         if (command.path.some(file => path.resolve(file.startsWith('\\\\?\\') ? file.slice(4) : file).toLowerCase() === changedPath)) scheduleHistoryRead(threadId);
@@ -422,10 +488,12 @@ function watchRollouts() {
 
 async function codexCommand() {
   if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
-  const installed = await installedDesktopCli(process.env.CODEX_CLI_PATH);
+  const configured = process.env.CODEX_CLI_PATH;
+  const pointsToProxy = configured && /[\\/]codex-native-proxy[^\\/]*\.exe$/i.test(configured);
+  const installed = await installedDesktopCli(pointsToProxy ? null : configured);
   if (installed) return installed;
-  if (process.env.CODEX_CLI_PATH) {
-    try { if ((await stat(process.env.CODEX_CLI_PATH)).isFile()) return process.env.CODEX_CLI_PATH; } catch { /* desktop path may be stale */ }
+  if (configured && !pointsToProxy) {
+    try { if ((await stat(configured)).isFile()) return configured; } catch { /* desktop path may be stale */ }
   }
   // Use the desktop runtime when present so models and protocol match Codex.
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
@@ -523,6 +591,196 @@ const ownership=new ThreadOwnership({
   }
 });
 
+const promptSamplePendingByThread = new Map();
+let promptSampleActive = false;
+
+async function postPromptSampleReply(command, result) {
+  await post(`/api/runner/${encodeURIComponent(deviceId)}/events`, {
+    type: 'prompt_suggestion_reply',
+    requestId: command.requestId,
+    sessionId: command.sessionId,
+    threadId: command.threadId,
+    ...result
+  });
+}
+
+async function executePromptSample(command) {
+  const threadId = command.threadId;
+  if (!threadId || typeof threadId !== 'string') {
+    await postPromptSampleReply(command, { text: null, skipped: 'invalid' });
+    return;
+  }
+  const isActive = () =>
+    activeTurns.has(threadId) ||
+    desktopBridge.native.activeTurns.has(threadId) ||
+    desktopRuntime.get(threadId)?.status?.type === 'active';
+  if (isActive()) {
+    await postPromptSampleReply(command, { text: null, skipped: 'active' });
+    return;
+  }
+  // Single-writer discipline: when the Desktop native proxy is configured and this
+  // thread is not explicitly runner-owned, NEVER acquire a second SQLite writer
+  // lock from runner.mjs's separate codex.exe process.
+  const useDesktopSingleWriter = Boolean(desktopBridge.native.configured && !resumedThreads.has(threadId));
+  if (useDesktopSingleWriter) {
+    if (!desktopBridge.native.connected || !desktopBridge.native.capabilities.promptSuggestions) {
+      await postPromptSampleReply(command, { text: null, skipped: 'desktop_proxy_needs_restart' });
+      return;
+    }
+    const sampleParams = {
+      threadId,
+      ...(command.expectedTurnId ? { expectedTurnId: command.expectedTurnId } : {}),
+      turnTrigger: 'automation',
+      prompt: PROMPT_SUGGESTION_PROMPT,
+      effort: 'low'
+    };
+    try {
+      let res;
+      try {
+        res = await desktopBridge.native.request('thread/sample', sampleParams);
+      } catch (error) {
+        if (!/requires a loaded source/i.test(error?.message || '')) throw error;
+        if (isActive()) {
+          await postPromptSampleReply(command, { text: null, skipped: 'active' });
+          return;
+        }
+        await desktopBridge.native.request('thread/resume', { threadId, excludeTurns: true });
+        if (isActive()) {
+          await postPromptSampleReply(command, { text: null, skipped: 'active' });
+          return;
+        }
+        res = await desktopBridge.native.request('thread/sample', sampleParams);
+      }
+      await postPromptSampleReply(command, {
+        text: res?.text ?? null,
+        turnId: res?.sourceTurnId || command.expectedTurnId || null,
+        source: 'desktop'
+      });
+    } catch {
+      await postPromptSampleReply(command, { text: null, skipped: 'desktop_error' });
+    }
+    return;
+  }
+  // Runner-only mode (no Desktop native proxy) or genuinely runner-owned thread.
+  const alreadyOwned = resumedThreads.has(threadId);
+  let turnId = command.expectedTurnId || null;
+  if (!alreadyOwned || !turnId) {
+    try {
+      const readRes = await callRpc(null, 'thread/read', { threadId, includeTurns: true }, 12000);
+      if (readRes?.thread?.status?.type === 'active') {
+        await postPromptSampleReply(command, { text: null, skipped: 'active' });
+        return;
+      }
+      const lastTurn = (readRes?.thread?.turns || []).at(-1);
+      if (!lastTurn || lastTurn.status !== 'completed') {
+        await postPromptSampleReply(command, { text: null, skipped: 'not_completed' });
+        return;
+      }
+      turnId = turnId || lastTurn.id || null;
+    } catch {
+      await postPromptSampleReply(command, { text: null, skipped: 'read_error' });
+      return;
+    }
+  }
+  let temporarilyLoaded = false;
+  try {
+    if (!alreadyOwned && !resumedThreads.has(threadId)) {
+      try {
+        await callRpc(null, 'thread/resume', { threadId, excludeTurns: true }, 12000);
+        temporarilyLoaded = true;
+      } catch (error) {
+        if (/already has an active writer/i.test(error?.message || '')) {
+          await postPromptSampleReply(command, { text: null, skipped: 'active_writer' });
+          return;
+        }
+        await postPromptSampleReply(command, { text: null, skipped: 'resume_error' });
+        return;
+      }
+    }
+    if (isActive()) {
+      await postPromptSampleReply(command, { text: null, skipped: 'active' });
+      return;
+    }
+    const res = await callRpc(null, 'thread/sample', {
+      threadId,
+      ...(turnId ? { expectedTurnId: turnId } : {}),
+      turnTrigger: 'automation',
+      prompt: PROMPT_SUGGESTION_PROMPT,
+      effort: 'low'
+    }, 25000);
+    await postPromptSampleReply(command, {
+      text: res?.text ?? null,
+      turnId: res?.sourceTurnId || turnId || null,
+      source: 'runner'
+    });
+  } catch (error) {
+    await postPromptSampleReply(command, {
+      text: null,
+      skipped: /already has an active writer/i.test(error?.message || '') ? 'active_writer' : 'sample_error'
+    });
+  } finally {
+    if (temporarilyLoaded && !resumedThreads.has(threadId) && !activeTurns.has(threadId)) {
+      await callRpc(null, 'thread/unsubscribe', { threadId }, 5000).catch(() => {});
+    }
+  }
+}
+
+async function drainPromptSamples() {
+  if (promptSampleActive) return;
+  promptSampleActive = true;
+  try {
+    while (promptSamplePendingByThread.size > 0) {
+      const [threadId, command] = promptSamplePendingByThread.entries().next().value;
+      promptSamplePendingByThread.delete(threadId);
+      await executePromptSample(command).catch(() => {});
+    }
+  } finally {
+    promptSampleActive = false;
+  }
+}
+
+async function runPromptSample(command) {
+  const key = command.threadId || `__invalid__:${command.requestId}`;
+  const prev = promptSamplePendingByThread.get(key);
+  if (prev) {
+    promptSamplePendingByThread.delete(key);
+    void postPromptSampleReply(prev, { text: null, skipped: 'superseded' });
+  }
+  promptSamplePendingByThread.set(key, command);
+  await drainPromptSamples();
+}
+
+async function postRewindReply(command, result) {
+  await post(`/api/runner/${encodeURIComponent(deviceId)}/events`, {
+    type: 'rewind_reply',
+    requestId: command.requestId,
+    sessionId: command.sessionId,
+    threadId: command.threadId,
+    ...result
+  });
+}
+
+async function postForkReply(command, result) {
+  await post(`/api/runner/${encodeURIComponent(deviceId)}/events`, {
+    type: 'fork_reply',
+    requestId: command.requestId,
+    sessionId: command.sessionId,
+    threadId: command.threadId,
+    ...result
+  });
+}
+
+async function postThreadActionReply(command, result) {
+  await post(`/api/runner/${encodeURIComponent(deviceId)}/events`, {
+    type: 'thread_action_reply',
+    requestId: command.requestId,
+    sessionId: command.sessionId,
+    threadId: command.threadId,
+    action: command.action,
+    ...result
+  });
+}
+
 async function handleCommand(command) {
   if (!codex) await startCodex();
   if (command.type === 'startThread') {
@@ -558,7 +816,7 @@ async function handleCommand(command) {
       };
       threadSessions.set(command.threadId,command.sessionId);
       if(command.executionOwner==='desktop' || desktopThreads.has(command.threadId)) {
-        const result=await desktopBridge.native.edit(command,{beforeRollback,onRollback});
+        const result=await withDesktopWriterRetry(command.threadId, () => desktopBridge.native.edit(command,{beforeRollback,onRollback}));
         await publish({method:'runner/desktopAccepted',params:{threadId:command.threadId,result,deliveryId:command.deliveryId,action:'edit'}},command.sessionId);
       } else {
         let {thread}=await callRpc(command.sessionId,'thread/read',{threadId:command.threadId,includeTurns:true});
@@ -571,6 +829,159 @@ async function handleCommand(command) {
         await callRpc(command.sessionId,'turn/start',{threadId:command.threadId,input:plan.input,...turnOptions(command)});
       }
     } catch(error) {await publish({method:'runner/actionError',params:{action:'edit',message:error.message,ambiguous:Boolean(error.ambiguous),rolledBack:Boolean(error.rolledBack || command.rolledBack)}},command.sessionId);}
+  } else if (command.type === 'rewindThread') {
+    try {
+      threadSessions.set(command.threadId, command.sessionId);
+      const cleanThread = (thread) => ({
+        ...thread,
+        turns: (thread?.turns || []).map(turn => ({ ...turn, items: registerHistoryMedia(command.threadId, turn.items || []) }))
+      });
+      if (command.executionOwner === 'desktop' || desktopThreads.has(command.threadId)) {
+        const out = await withDesktopWriterRetry(command.threadId, () => desktopBridge.native.rewind(command));
+        await postRewindReply(command, { ok: true, thread: cleanThread(out.thread), restoredText: out.restoredText, restoredImages: out.restoredImages });
+      } else {
+        let { thread } = await callRpc(command.sessionId, 'thread/read', { threadId: command.threadId, includeTurns: true });
+        if (!resumedThreads.has(command.threadId)) {
+          await callRpc(command.sessionId, 'thread/resume', { threadId: command.threadId, excludeTurns: true });
+          resumedThreads.add(command.threadId);
+          ({ thread } = await callRpc(command.sessionId, 'thread/read', { threadId: command.threadId, includeTurns: true }));
+        }
+        const plan = prepareMessageRewind(thread, command);
+        const result = await callRpc(command.sessionId, 'thread/revert', { threadId: command.threadId, beforeTurnId: plan.beforeTurnId });
+        activeTurns.delete(command.threadId);
+        await postRewindReply(command, { ok: true, thread: cleanThread(result.thread), restoredText: plan.restoredText, restoredImages: plan.restoredImages });
+      }
+    } catch (error) {
+      await postRewindReply(command, { ok: false, error: error.message });
+    }
+  } else if (command.type === 'forkThread') {
+    try {
+      const baseParams = { threadId: command.threadId, excludeTurns: true, ...(command.cwd ? { cwd: command.cwd } : {}) };
+      const forkParams = command.lastTurnId ? { ...baseParams, lastTurnId: command.lastTurnId } : baseParams;
+      const useDesktop = Boolean((command.executionOwner === 'desktop' || desktopThreads.has(command.threadId)) && desktopBridge.native.connected && desktopBridge.native.capabilities?.fork);
+      let usedDesktop = false;
+      let result;
+      if (useDesktop) {
+        result = await desktopBridge.native.fork({ params: forkParams });
+        usedDesktop = true;
+      } else {
+        try {
+          result = await callRpc(command.sessionId, 'thread/fork', forkParams);
+        } catch (error) {
+          if (forkParams.lastTurnId && /lastTurnId|unknown field|unexpected|invalid/i.test(error.message || '')) {
+            result = await callRpc(command.sessionId, 'thread/fork', baseParams);
+          } else throw error;
+        }
+      }
+      const forkedId = result?.thread?.id;
+      if (!forkedId) throw new Error('执行端未返回分叉后的对话编号。');
+      const rpcFork = (method, params) => usedDesktop ? desktopBridge.native.request(method, params) : callRpc(command.sessionId, method, params);
+      let readRes = await rpcFork('thread/read', { threadId: forkedId, includeTurns: true });
+      let forkedThread = readRes?.thread || result.thread;
+      if (command.lastTurnId && Array.isArray(forkedThread?.turns) && forkedThread.turns.length) {
+        let targetIdx = forkedThread.turns.findIndex(t => t.id === command.lastTurnId);
+        if (targetIdx < 0 && Number.isInteger(command.lastTurnIndex) && command.lastTurnIndex >= 0 && command.lastTurnIndex < forkedThread.turns.length) {
+          targetIdx = command.lastTurnIndex;
+        }
+        if (targetIdx >= 0 && targetIdx + 1 < forkedThread.turns.length) {
+          const reverted = await rpcFork('thread/revert', { threadId: forkedId, beforeTurnId: forkedThread.turns[targetIdx + 1].id });
+          if (reverted?.thread) forkedThread = reverted.thread;
+        }
+      }
+      if (command.title) {
+        try { await rpcFork('thread/name/set', { threadId: forkedId, name: command.title }); } catch {}
+      }
+      if (usedDesktop) {
+        desktopThreads.add(forkedId);
+        nativeSubscriptions.add(forkedId);
+        nativeSubscriptionSignature = '';
+        syncNativeDesktop();
+      } else {
+        try { await callRpc(command.sessionId, 'thread/unsubscribe', { threadId: forkedId }); } catch {}
+      }
+      const clean = {
+        ...forkedThread,
+        ...(command.title && !forkedThread?.name ? { name: command.title } : {}),
+        turns: (forkedThread?.turns || []).map(turn => ({ ...turn, items: registerHistoryMedia(forkedId, turn.items || []) }))
+      };
+      if (typeof scheduleThreadListRefresh === 'function') scheduleThreadListRefresh();
+      await postForkReply(command, { ok: true, thread: clean, origin: usedDesktop ? 'desktop' : 'runner' });
+    } catch (error) {
+      await postForkReply(command, { ok: false, error: error.message });
+    }
+  } else if (command.type === 'threadAction') {
+    const actionMap = {
+      rename: { method: 'thread/name/set', params: { threadId: command.threadId, name: command.title }, cap: 'threadActions' },
+      archive: { method: 'thread/archive', params: { threadId: command.threadId }, cap: 'threadActions' },
+      unarchive: { method: 'thread/unarchive', params: { threadId: command.threadId }, cap: 'threadActions' },
+      delete: { method: 'thread/delete', params: { threadId: command.threadId }, cap: 'threadActions' },
+      compact: { method: 'thread/compact/start', params: { threadId: command.threadId }, cap: 'compact' }
+    };
+    const spec = actionMap[command.action];
+    if (!spec || !command.threadId) {
+      await postThreadActionReply(command, { ok: false, error: !spec ? '不支持的对话操作。' : '缺少对话编号。' });
+      return;
+    }
+    const { method, params, cap } = spec;
+    const useDesktop = Boolean(command.executionOwner === 'desktop' || desktopThreads.has(command.threadId) || (desktopBridge.native.configured && !resumedThreads.has(command.threadId)));
+    try {
+      let result;
+      if (useDesktop) {
+        if (!desktopBridge.native.connected || !desktopBridge.native.capabilities?.[cap]) {
+          await postThreadActionReply(command, {
+            ok: false,
+            needsDesktopRestart: true,
+            error: '需先重启一次桌面 Codex 以加载新版代理能力（待桌面任务结束后重启即可）。'
+          });
+          return;
+        }
+        result = await withDesktopWriterRetry(command.threadId, async () => {
+          try {
+            return await desktopBridge.native.request(method, params);
+          } catch (error) {
+            if (command.action === 'compact' && /requires a loaded source|notLoaded|not loaded/i.test(error?.message || '')) {
+              await desktopBridge.native.request('thread/resume', { threadId: command.threadId, excludeTurns: true });
+              return await desktopBridge.native.request(method, params);
+            }
+            throw error;
+          }
+        });
+      } else {
+        result = await callRpc(command.sessionId, method, params);
+        if (['archive', 'delete'].includes(command.action)) {
+          resumedThreads.delete(command.threadId);
+          activeTurns.delete(command.threadId);
+        }
+      }
+      if (['rename', 'archive', 'unarchive', 'delete'].includes(command.action)) scheduleThreadListRefresh();
+      await postThreadActionReply(command, { ok: true, result });
+    } catch (error) {
+      if (['delete', 'archive'].includes(command.action) && isMissingRolloutError(error)) {
+        try {
+          if (useDesktop) await desktopBridge.native.request('thread/unsubscribe', { threadId: command.threadId });
+          else await callRpc(command.sessionId, 'thread/unsubscribe', { threadId: command.threadId });
+        } catch {}
+        desktopThreads.delete(command.threadId);
+        nativeSubscriptions.delete(command.threadId);
+        resumedThreads.delete(command.threadId);
+        activeTurns.delete(command.threadId);
+        threadSessions.delete(command.threadId);
+        clearTimeout(historyTimers.get(command.threadId));
+        historyTimers.delete(command.threadId);
+        historyCommands.delete(command.threadId);
+        historyReaders.delete(command.threadId);
+        historySignatures.delete(command.threadId);
+        desktopRuntimeStates.delete(command.threadId);
+        if (useDesktop) {
+          nativeSubscriptionSignature = '';
+          syncNativeDesktop();
+        }
+        scheduleThreadListRefresh();
+        await postThreadActionReply(command, { ok: true, unmaterialized: true });
+        return;
+      }
+      await postThreadActionReply(command, { ok: false, error: error.message });
+    }
   } else if (command.type === 'startTurn') {
     try {
       const input=await hydrateImageInput(command.input || [{type:'text',text:command.text}],async id=>{
@@ -592,7 +1003,7 @@ async function handleCommand(command) {
         try { await callRpc(command.sessionId, 'thread/resume', { threadId: command.threadId, cwd: command.cwd, ...threadOptions(command), excludeTurns:true }); }
         catch (error) {
           if (!/already has an active writer/i.test(error.message)) throw error;
-          if (!desktopBridge.available) throw new Error('这条对话由桌面 Codex 占用。桌面通信入口未连接，请从桌面任务启动 Relay 后重试；输入内容已保留。');
+          if (!desktopBridge.available) throw new Error('这条对话正由 Codex 桌面版打开。当前桌面代理通道未连接，请先正常关闭并重新打开这台电脑上的 Codex 桌面版后重试；输入已保留。');
           return await sendThroughDesktop(command);
         }
         resumedThreads.add(command.threadId);
@@ -622,6 +1033,8 @@ async function handleCommand(command) {
     } catch (error) { await publishHistoryError(command, error); }
   } else if (command.type === 'listThreads') {
     scheduleThreadListRefresh();
+  } else if (command.type === 'samplePrompt') {
+    await runPromptSample(command);
   } else if (command.type === 'interrupt') {
     if ((command.executionOwner === 'desktop' || desktopThreads.has(command.threadId)) && desktopBridge.native.configured) {
       try { await desktopBridge.native.interrupt(command); }
@@ -644,7 +1057,7 @@ async function handleCommand(command) {
     try{const usage=await historyUsage.read();await publishHistoricalUsage(usage);}
     catch(error){await publishHistoricalUsage({status:'error',error:error.message});}
   } else if(command.type==='queryHistoricalUsage') {
-    try{const usage=await historyUsage.query(command.range);await post(`/api/runner/${encodeURIComponent(deviceId)}/events`,{type:'historical_usage_query',requestId:command.requestId,usage});}
+    try{const usage=await historyUsage.query(command.range,{tzOffsetMinutes:command.tzOffset});await post(`/api/runner/${encodeURIComponent(deviceId)}/events`,{type:'historical_usage_query',requestId:command.requestId,usage});}
     catch(error){await post(`/api/runner/${encodeURIComponent(deviceId)}/events`,{type:'historical_usage_query',requestId:command.requestId,error:error.message});}
   } else if(command.type==='readHtmlPreview'){
     try{const result=await htmlPreviewReader.read(command);await post(`/api/runner/${encodeURIComponent(deviceId)}/events`,{type:'media',requestId:command.requestId,...result});}
@@ -666,7 +1079,7 @@ async function handleCommand(command) {
     try {
       await desktopBridge.answer(command);
       await publish({method:'runner/questionAnswered',params:{itemId:command.itemId,answers:command.answers,delivery:'question'}},command.sessionId);
-      scheduleHistoryRead(command.threadId);
+      scheduleHistoryRead(command.threadId, { immediate: true });
     } catch(error) { await publish({method:'runner/questionAnswerError',params:{itemId:command.itemId,message:error.message}},command.sessionId); }
   } else if (command.type === 'respond') {
     try {
@@ -674,6 +1087,46 @@ async function handleCommand(command) {
       else codex.stdin.write(`${JSON.stringify({ id: command.requestId, result: command.result })}\n`);
       await publish({method:'runner/responseSubmitted',params:{requestId:command.requestId,itemId:command.itemId}},command.sessionId);
     } catch(error) { await publish({method:'runner/responseError',params:{requestId:command.requestId,itemId:command.itemId,message:error.message,ambiguous:Boolean(error.ambiguous)}},command.sessionId); }
+  }
+}
+
+const isActiveWriterError = err => /already has an active writer/i.test(err?.message || '');
+const isMissingRolloutError = err => /no rollout found|thread not found|unknown thread/i.test(err?.message || '');
+
+function friendlyActiveWriterError(err) {
+  if (!isActiveWriterError(err)) return err;
+  const wrapped = new Error('这条对话正被另一个 Codex 客户端（如 T3 Code 或命令行 CLI）占用写入锁，请先关闭或切走另一端后重试。');
+  wrapped.ambiguous = Boolean(err?.ambiguous);
+  wrapped.rolledBack = Boolean(err?.rolledBack);
+  return wrapped;
+}
+
+async function releaseOwnRunnerWriterIfHeld(threadId) {
+  if (!threadId || activeTurns.has(threadId)) return false;
+  let held = resumedThreads.has(threadId);
+  if (!held) {
+    try {
+      const loaded = await ownership.loaded();
+      held = loaded.includes(threadId);
+    } catch { return false; }
+  }
+  if (!held) return false;
+  await callRpc(null, 'thread/unsubscribe', { threadId }, 5000).catch(() => {});
+  resumedThreads.delete(threadId);
+  return true;
+}
+
+async function withDesktopWriterRetry(threadId, fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    if (!isActiveWriterError(error)) throw error;
+    const released = await releaseOwnRunnerWriterIfHeld(threadId);
+    if (released) {
+      try { return await fn(); }
+      catch (retryErr) { throw friendlyActiveWriterError(retryErr); }
+    }
+    throw friendlyActiveWriterError(error);
   }
 }
 
@@ -693,10 +1146,10 @@ async function sendThroughDesktop(command) {
     if (paths.length) await publishRolloutHistory({...historyCommand,path:paths});
   }
   const settings=historyReaders.get(command.threadId)?.settings || {};
-  const result = await desktopBridge.send(command, settings.permission, settings.serviceTier);
+  const result = await withDesktopWriterRetry(command.threadId, () => desktopBridge.send(command, settings.permission, settings.serviceTier));
   desktopThreads.add(command.threadId);
   await publish({method:'runner/desktopAccepted',params:{threadId:command.threadId, model:command.model, effort:command.effort, result}},command.sessionId);
-  if (historyCommands.has(command.threadId)) scheduleHistoryRead(command.threadId);
+  if (historyCommands.has(command.threadId)) scheduleHistoryRead(command.threadId, { immediate: true });
   else void rolloutPathsFor(command.threadId).then(paths => {
     if (paths.length) return publishRolloutHistory({...historyCommand,path:paths});
   }).catch(error => console.error('历史同步失败：' + error.message));
@@ -728,7 +1181,7 @@ async function connectCommands() {
           const data = frame.split('\n').find(line => line.startsWith('data:'))?.slice(5).trim();
           if (data) {
             const command=JSON.parse(data);
-            if (['readThread','readCatalog','readUsage','readHistoricalUsage','queryHistoricalUsage','composerContext'].includes(command.type) && command.operation!=='releaseRunner') handleCommand(command).catch(error=>console.error('读取状态失败：'+error.message));
+            if (['readThread','readCatalog','readUsage','readHistoricalUsage','queryHistoricalUsage','composerContext','samplePrompt','readMedia','readHtmlPreview'].includes(command.type) && command.operation!=='releaseRunner') handleCommand(command).catch(error=>console.error('读取状态失败：'+error.message));
             else await handleCommand(command);
           }
         }

@@ -13,6 +13,16 @@ test('execution channels deny administrative APIs, absolute URLs and encoded tra
   assert.equal(executionPath('/api/sessions/abc/turns','POST'),true);
   assert.equal(executionPath('/api/sessions/abc/queued/def/send','POST'),true);
   assert.equal(executionPath('/api/devices/pc-x/uploads/'+crypto.randomUUID()),true);
+  assert.equal(executionPath('/api/sessions/abc','DELETE'),true);
+  assert.equal(executionPath('/api/connectors/abc','DELETE'),false);
+  assert.equal(executionPath('/api/sessions/abc/settle','PATCH'),true);
+  assert.equal(executionPath('/api/sessions/abc/pin','PATCH'),true);
+  assert.equal(executionPath('/api/sessions/abc/snooze','PATCH'),true);
+  assert.equal(executionPath('/api/sessions/abc/git-diff','GET'),true);
+  assert.equal(executionPath('/api/sessions/abc/fork','POST'),true);
+  assert.equal(executionPath('/api/sessions/abc/turns/t1/events','GET'),true);
+  assert.equal(executionPath('/api/search?q=hello','GET'),true);
+  assert.equal(executionPath('/api/search?q=hello','DELETE'),false);
 });
 test('gateway replies are device-bound, timed out requests are never retried',async()=>{
   const sent=[],gateway=new DeviceGateway({send:(id,command)=>sent.push({id,command}),timeout:30});

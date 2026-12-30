@@ -13,10 +13,11 @@ test('live summaries announce completion after the raw event; reconnect catches 
   const tracker=new TaskNotices(),notices=[];
   const context=vm.createContext({state,taskNoticeTracker:tracker,sessionPatchChanged:()=>true,
     activeSession:()=>state.sessions.find(s=>s.id===state.activeSessionId),sessionProjectId:()=>null,deviceSession:()=>null,
+    getActiveOptimisticPatch:()=>null,
     restoreReceiptOwners(){},ensureSessionHistory(){},reconcileDelivery(){},scheduleRender(){},scheduleResumeSave(){},historyPreloader:{schedule(){}},
     viewFor:s=>({status:s.status}),applyRelay:view=>{view.status='done';return true;},
     observeTaskNotices:baseline=>notices.push(...tracker.observe(state.sessions,{baseline}))});
-  vm.runInContext(section('function applyEvent(event)', 'function connectStream()'),context);
+  vm.runInContext(section('function applyEvent(event)', 'function connectStream('),context);
   const summary={id:'one',deviceId:'local',status:'done',completionToken:'old',pendingAttention:[]};
   context.applyEvent({type:'snapshot',sessions:[summary]});assert.deepEqual(notices,[]);
   context.applyEvent({...summary,type:'session',status:'running',activeTurnId:'new'});
